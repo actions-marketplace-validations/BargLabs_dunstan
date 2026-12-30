@@ -6,10 +6,11 @@
 // only where its route allows: the artifact download's, to Actions storage, and the issue read's, to
 // another issue on the API.
 //
-// The App holds Contents: read because GitHub requires it for the git-database commit and compare
-// endpoints (docs/hosted.md, "Contents: read"). This guard is what keeps that permission to commit
-// existence and ancestry, and the type of the object at a path: no route that returns a file's
-// contents is on the list, and the four GraphQL routes admit only their own fixed query.
+// The App holds Contents: read because GitHub requires it for the commit and compare endpoints
+// (docs/hosted.md, "Contents: read"). This guard is what keeps that permission to commit existence,
+// ancestry, commit/compare file paths (D.18 review blocks), and the type of the object at a path:
+// no route that returns a file's contents is on the list, and the four GraphQL routes admit only
+// their own fixed query.
 
 import {
   CLOSE_BASE_QUERY,
@@ -119,7 +120,16 @@ export const ROUTES: readonly Route[] = [
   route('repository', 'GET', `/repos/${REPO}`),
   route('issue', 'GET', `/repos/${REPO}/issues/${NUM}`, { redirectsTo: 'issue' }),
   route('commit (git database)', 'GET', `/repos/${REPO}/git/commits/${SHA}`),
+  // DRAFT D.18 (review blocks): each review commit's changed-file paths, the paged comparison from
+  // handback head to pull request head, and the first-page comparison from base to handback head.
+  route('commit files', 'GET', `/repos/${REPO}/commits/${SHA}\\?${PAGE}`),
   route('compare', 'GET', `/repos/${REPO}/compare/${SHA}\\.\\.\\.${SHA}\\?per_page=1`),
+  route('compare (paged)', 'GET', `/repos/${REPO}/compare/${SHA}\\.\\.\\.${SHA}\\?${PAGE}`),
+  route(
+    'compare (first page)',
+    'GET',
+    `/repos/${REPO}/compare/${SHA}\\.\\.\\.${SHA}\\?per_page=1&page=1`,
+  ),
   route('check runs', 'GET', `/repos/${REPO}/commits/${SHA}/check-runs\\?filter=latest&${PAGE}`),
   // Spec 0.1.4, amended 2026-10-13: the workflow run of each check run's suite.
   route(
@@ -265,10 +275,49 @@ function bodyText(body: RequestInit['body']): string | undefined {
   throw new RouteRefused('only a string request body is allowed');
 }
 
+// GraphQL errors that answer the question asked. Any other (a limit, a timeout, an error with no type)
+// is GitHub failing to answer it.
+const GRAPHQL_ANSWERS: ReadonlySet<unknown> = new Set([
+  'NOT_FOUND',
+  'FORBIDDEN',
+  'INSUFFICIENT_SCOPES',
+]);
+
+// Whether GitHub's answer is a passing fault rather than an answer: it erred, it limited the rate, or it
+// refused a token it had just issued. A 403 is a limit by the reader's rule (src/evidence/http.ts,
+// retryWaitMs) or by its message, since a secondary limit can come with neither header; any other 403
+// is GitHub's answer. GraphQL answers its limits and errors with 200. The body is read from a copy, and
+// only of a 403 or a GraphQL answer.
+async function passingFault(response: Response, url: URL): Promise<boolean> {
+  const { status, headers } = response;
+  if (status >= 500 || status === 429 || status === 401) return true;
+  if (status === 403) {
+    if (headers.get('x-ratelimit-remaining') === '0' || headers.has('retry-after')) return true;
+    return /rate limit/i.test(await response.clone().text());
+  }
+  if (status !== 200 || url.pathname !== '/graphql') return false;
+  let answer: unknown;
+  try {
+    answer = await response.clone().json();
+  } catch {
+    return true;
+  }
+  const { data, errors } = (answer ?? {}) as { data?: unknown; errors?: unknown };
+  // Neither: not a GraphQL answer, but a message such as a limit's.
+  if (data === undefined && errors === undefined) return true;
+  return (
+    Array.isArray(errors) &&
+    errors.some((e) => !GRAPHQL_ANSWERS.has((e as { type?: unknown } | null)?.type))
+  );
+}
+
 export class GuardedTransport {
   // Every refusal, so the caller can fail the request even when a reader would have recorded the
   // refusal as an unreadable source.
   readonly refused: string[] = [];
+  // The requests whose last answer was a passing fault, or that got none. A later answer to the same
+  // request takes it out, so what is left is what a finished check could not read for that reason.
+  readonly #faults = new Set<string>();
   readonly #network: typeof fetch;
   readonly #sleep: (ms: number) => Promise<void>;
 
@@ -293,6 +342,14 @@ export class GuardedTransport {
     throw e;
   }
 
+  get faults(): number {
+    return this.#faults.size;
+  }
+
+  forgetFaults(): void {
+    this.#faults.clear();
+  }
+
   readonly fetch = (async (input: string | URL | Request, init?: RequestInit) => {
     if (input instanceof Request) this.#refuse(new RouteRefused('pass a URL, not a Request'));
     let route: Route;
@@ -305,6 +362,8 @@ export class GuardedTransport {
     } catch (e) {
       this.#refuse(e);
     }
+    const asked = `${method} ${url.href} ${bodyText(init?.body) ?? ''}`;
+    this.#faults.add(asked);
     let response = await this.#network(url.href, { ...init, method, redirect: 'manual' });
     for (let hop = 0; route.redirectsTo !== undefined && isRedirect(response.status); hop++) {
       const location = response.headers.get('location');
@@ -322,6 +381,7 @@ export class GuardedTransport {
           ? await this.#network(next.href, { ...init, method, redirect: 'manual' })
           : await this.#network(next.href, { method: 'GET', redirect: 'manual' });
     }
+    if (!(await passingFault(response, url))) this.#faults.delete(asked);
     return response;
   }) as typeof fetch;
 }

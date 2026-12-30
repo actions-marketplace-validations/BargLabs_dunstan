@@ -26,7 +26,7 @@ self-contained file with no dependencies, so nothing is built and nothing else i
 /plugin install dunstan@barglabs
 ```
 
-The plugin starts the server with `npx -y dunstan@0.1.26 mcp` and adds the `dunstan-check` skill. When
+The plugin starts the server with `npx -y dunstan@0.1.36 mcp`, in its own data folder, and adds the `dunstan-check` skill. When
 you enable it, Claude Code asks for an optional GitHub token (below). It stores the value in your
 system's secure credential store and passes it to the server as `GITHUB_TOKEN`. Leave it empty to read
 public repositories anonymously (a `closes` reference and a `tests` count then need the token; see
@@ -44,12 +44,19 @@ environment setting:
   "mcpServers": {
     "dunstan": {
       "command": "npx",
-      "args": ["-y", "dunstan@0.1.26", "mcp"],
+      "args": ["-y", "dunstan@0.1.36", "mcp"],
       "env": { "GITHUB_TOKEN": "<a fine-grained, read-only token>" }
     }
   }
 }
 ```
+
+A client that starts its servers in the project you have open starts npx there too, and npx runs a
+`dunstan` that the project itself carries in `node_modules`, and follows the project's `.npmrc`: with
+your token. With such a client, or if you do not know, open only projects you trust, or install the
+package once (`npm install -g dunstan@0.1.36`) and use `"command": "dunstan", "args": ["mcp"]`, which
+reads nothing from the project to start. The plugin does not start npx in the project. In every client,
+a project whose own settings the client follows can still change the environment a server runs in.
 
 Without `GITHUB_TOKEN` the server reads public repositories anonymously, within GitHub's anonymous
 rate limit, and the result says so in a `note:` line. Two reads always need a token, even on a public
@@ -256,7 +263,7 @@ text item: exactly what `dunstan suggest` prints for that report (`src/mcp/serve
 this). Each claim the prose extractor proposes that the block does not declare is listed with its
 sentence, its kind, its value and the block field that would declare it, with two choices: declare
 it in the block, or reword it if it is not a claim about this pull request. The output is labelled
-with the extractor's version and its measured precision ("unmeasured" for 0.1.5).
+with the extractor's version and its measured precision ("unmeasured" for 0.1.6).
 
 It is a sibling of the check, not an option on it, because it needs no pull request: it reads
 nothing, writes nothing, and makes no call (`readOnlyHint: true`, `openWorldHint: false`). It is

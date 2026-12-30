@@ -1,5 +1,5 @@
 // The GitHub App as docs/hosted.md states it ("Contents: read"): read-only permissions, exactly
-// these, no event subscriptions; every installation token asks for the same set; and the Contents:
+// these, one event subscription; every installation token asks for the same set; and the Contents:
 // read caveat is stated on the install page and in docs/hosted.md.
 
 import { readFileSync } from 'node:fs';
@@ -29,8 +29,8 @@ describe('the GitHub App manifest', () => {
     expect(READ_PERMISSIONS).toEqual(manifest.default_permissions);
   });
 
-  it('subscribes to no events (installation events are always delivered to an App)', () => {
-    expect(manifest.default_events).toEqual([]);
+  it('subscribes to pull_request alone, for automatic records (installation events always arrive)', () => {
+    expect(manifest.default_events).toEqual(['pull_request']);
   });
 
   it('states the Contents: read caveat on the install page', () => {
@@ -43,6 +43,23 @@ describe('the GitHub App manifest', () => {
     const doc = readFileSync(join(ROOT, 'docs/hosted.md'), 'utf8');
     expect(doc).toMatch(/Contents: read/);
     expect(doc).toMatch(/Controller: Barg Labs Inc\./);
+  });
+
+  it('says in docs/hosted.md that changed lines reach the service, and what retention 0 still keeps', () => {
+    const doc = readFileSync(join(ROOT, 'docs/hosted.md'), 'utf8').replace(/\s+/g, ' ');
+    const recorded = JSON.parse(
+      readFileSync(join(ROOT, 'hosted/test/recorded/pull-files.json'), 'utf8'),
+    ) as unknown;
+    expect(JSON.stringify(recorded)).toContain('"patch"');
+    expect(doc).toContain(
+      "| The list of changed files (`pulls/{n}/files`) | Each file's patch: its changed lines |",
+    );
+    expect(doc).toContain('The usage ledger is still kept');
+    expect(doc).toContain(
+      'except the claims in a handback block, and a username that the block names',
+    );
+    expect(manifest.description).not.toMatch(/store nothing/);
+    expect(doc).not.toMatch(/and nothing else, the App reads|stores nothing\./);
   });
 
   it('builds the creation form only with a real origin in place of the placeholder', () => {

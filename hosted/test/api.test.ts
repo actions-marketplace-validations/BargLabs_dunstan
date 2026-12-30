@@ -12,6 +12,7 @@ import { type JsonValue, parseStrictJson } from '../../src/spec/json.js';
 import { setRetentionSql } from '../scripts/set-retention.js';
 import { type Deps, handle } from '../src/app.js';
 import { utf8 } from '../src/encoding.js';
+import type { RecordBucket } from '../src/env.js';
 import { verifySsh } from '../src/sshsig.js';
 import {
   type Answer,
@@ -31,7 +32,7 @@ import {
   webhook,
 } from './support.js';
 
-const CHECKER = { name: 'dunstan', version: '0.1.26', digest: { sha256: 'a'.repeat(64) } };
+const CHECKER = { name: 'dunstan', version: '0.1.36', digest: { sha256: 'a'.repeat(64) } };
 const NOW = new Date('2026-10-04T12:00:00Z');
 // The Worker's artifact budgets (docs/hosted.md, "Artifact size").
 const WORKER_ARCHIVE_BUDGET = 24 * MiB;
@@ -48,6 +49,34 @@ function deps(answers?: Map<string, Answer>): Deps & { requests: { url: string }
     now: () => NOW,
     sleep: async () => {},
     requests: network.requests,
+  };
+}
+
+// An in-memory bucket that stamps every object it stores with one `uploaded`, as R2's put does with
+// its own clock, and answers it from put, get and list.
+function stampingBucket(uploaded: Date): RecordBucket {
+  const objects = new Map<string, string>();
+  return {
+    async put(key, value) {
+      objects.set(key, value);
+      return { key, uploaded };
+    },
+    async get(key) {
+      const value = objects.get(key);
+      return value === undefined ? null : { key, uploaded, text: async () => value };
+    },
+    async delete(keys) {
+      for (const k of typeof keys === 'string' ? [keys] : keys) objects.delete(k);
+    },
+    async list(options) {
+      const prefix = options?.prefix ?? '';
+      const keys = [...objects.keys()].filter((k) => k.startsWith(prefix));
+      return {
+        objects: keys.map((k) => ({ key: k, uploaded })),
+        delimitedPrefixes: [],
+        truncated: false,
+      };
+    },
   };
 }
 
@@ -99,7 +128,12 @@ describe('POST /v0.1/check', () => {
     );
     expect(signature.ok).toBe(true);
     expect(body.claimsTable).toContain('pass');
-    expect(body.expiresAt).toBe('2027-01-02T12:00:00.000Z');
+    // R2 stamps the object's `uploaded` with its own clock, not deps.now(): the expiry is 90 days on
+    // from that instant, the one GET /v0.1/records/:id answers below (#215).
+    const listed = (await emulated.env.RECORDS.list({ prefix: 'records/' })).objects;
+    expect(listed).toHaveLength(1);
+    const uploaded = (listed[0] as { uploaded: Date }).uploaded;
+    expect(body.expiresAt).toBe(new Date(uploaded.getTime() + 90 * 86_400_000).toISOString());
     expect(body.rerun).toMatchObject({
       file: `dunstan-example-org-example-repo-${PR}.json`,
       offline: `dunstan verify dunstan-example-org-example-repo-${PR}.json --sig dunstan-example-org-example-repo-${PR}.json.sig --allowed-signers record-signers`,
@@ -116,6 +150,32 @@ describe('POST /v0.1/check', () => {
     const again = (await fetched.json()) as Record<string, string>;
     expect(again.record).toBe(body.record);
     expect(again.signature).toBe(body.signature);
+    expect(again.expiresAt).toBe(body.expiresAt);
+  });
+
+  it("answers the stored record's expiresAt, from R2's uploaded and not a second clock reading", async () => {
+    // A bucket whose put stamps `uploaded` 106 ms before deps.now(), as R2 did for record b1d36d90…
+    // (#215): the check answered 18:48:38.988Z and the records read 18:48:38.882Z.
+    const uploaded = new Date(NOW.getTime() - 106);
+    const env = { ...emulated.env, RECORDS: stampingBucket(uploaded) };
+    const response = await handle(
+      checkRequest(key, { repository: REPO, pullRequest: PR, report: scenarioReport() }),
+      env,
+      deps(),
+    );
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as { id: string; expiresAt: string };
+    const fetched = await handle(
+      new Request(`https://hosted.test/v0.1/records/${body.id}`, {
+        headers: { authorization: `Bearer ${key}` },
+      }),
+      env,
+      deps(),
+    );
+    expect(fetched.status).toBe(200);
+    const again = (await fetched.json()) as { expiresAt: string };
+    expect(again.expiresAt).toBe('2027-01-02T11:59:59.894Z');
+    expect(body.expiresAt).toBe(again.expiresAt);
   });
 
   it('gives the same record for a posted block as for its embedding as a report', async () => {
@@ -242,12 +302,14 @@ describe('POST /v0.1/check', () => {
     expect((await handle(request, emulated.env, deps())).status).toBe(400);
   });
 
-  it('answers 413 for a streamed body over 1 MiB, without a length', async () => {
+  // A body may carry session logs up to 16 MiB (session-logs.test.ts); without them the limit is
+  // still 1 MiB, with the same answer as before session logs.
+  function streamed(chunks: number) {
     const chunk = new TextEncoder().encode('x'.repeat(64 * 1024));
-    let sent = 0;
+    const counter = { sent: 0 };
     const body = new ReadableStream<Uint8Array>({
       pull(controller) {
-        if (sent++ < 20) controller.enqueue(chunk);
+        if (counter.sent++ < chunks) controller.enqueue(chunk);
         else controller.close();
       },
     });
@@ -257,8 +319,54 @@ describe('POST /v0.1/check', () => {
       body,
       duplex: 'half',
     } as RequestInit);
+    return { request, counter };
+  }
+
+  it('answers 413 for a streamed body over 1 MiB, without a length, with the 1 MiB message', async () => {
+    const { request } = streamed(20);
+    const response = await handle(request, emulated.env, deps());
+    expect(response.status).toBe(413);
+    expect(await response.json()).toEqual({
+      error: { code: 'too_large', message: 'the body is over 1048576 bytes' },
+    });
+  });
+
+  it('stops reading a streamed body once it is past 16 MiB', async () => {
+    const { request, counter } = streamed(16 * 20);
     expect((await handle(request, emulated.env, deps())).status).toBe(413);
-    expect(sent).toBeLessThan(20);
+    expect(counter.sent).toBeLessThan(16 * 20);
+  });
+
+  it('answers a 1.5 MiB body without session logs with 413 and the message it always had', async () => {
+    const d = deps();
+    const response = await handle(
+      checkRequest(key, { repository: REPO, pullRequest: PR, report: 'x'.repeat(1.5 * MiB) }),
+      emulated.env,
+      d,
+    );
+    expect(response.status).toBe(413);
+    expect(await response.json()).toEqual({
+      error: { code: 'too_large', message: 'the body is over 1048576 bytes' },
+    });
+    expect(d.requests).toEqual([]);
+    expect(await storedCount()).toBe(0);
+  });
+
+  it('answers a body over 16 MiB without session logs with 413 naming the 16 MiB read limit', async () => {
+    // Above the read limit with session logs, the body is refused before it is parsed, so whether
+    // it carries logs is never known: the message names the read limit, not 1 MiB.
+    const d = deps();
+    const response = await handle(
+      checkRequest(key, { repository: REPO, pullRequest: PR, report: 'x'.repeat(16 * MiB + 1) }),
+      emulated.env,
+      d,
+    );
+    expect(response.status).toBe(413);
+    expect(await response.json()).toEqual({
+      error: { code: 'too_large', message: 'the body is over 16777216 bytes' },
+    });
+    expect(d.requests).toEqual([]);
+    expect(await storedCount()).toBe(0);
   });
 
   it('stores nothing and returns no verdict when the App is uninstalled during the check', async () => {
@@ -416,6 +524,6 @@ describe('GET /v0.1/health', () => {
       emulated.env,
       deps(),
     );
-    expect(await response.json()).toEqual({ status: 'ok', checker: CHECKER, spec: '0.1.13' });
+    expect(await response.json()).toEqual({ status: 'ok', checker: CHECKER, spec: '0.1.14' });
   });
 });

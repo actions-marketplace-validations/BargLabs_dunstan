@@ -9,12 +9,14 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { HEAD, REPO } from '../__tests__/fake-github.js';
 import { renderSummary, titleFor } from '../action/outcome.js';
-import type { Evidence } from '../check/types.js';
+import { runChecks } from '../check/index.js';
+import type { Block, Claim, Evidence } from '../check/types.js';
 import { renderRecord } from '../cli/output.js';
 import { handbackResult } from '../mcp/server.js';
 import { buildRecord, recordBlock, serializeRecord } from '../record/build.js';
 import { CHECKER_NAME, CHECKER_VERSION } from '../record/checker.js';
 import { verifyRecord } from '../record/verify.js';
+import { remedyFor } from '../remedy/remedies.js';
 import { extractHandbackBlock } from '../spec/extract.js';
 import { sha256Canonical } from '../spec/jcs.js';
 import type { JsonValue } from '../spec/json.js';
@@ -30,6 +32,7 @@ import {
   noteText,
   POSSIBLE_DISAGREEMENT,
   RECORD_SHOWS,
+  testCountLine,
 } from './present.js';
 
 const OLD_WORDING = /differs|mismatch|false claim/i;
@@ -164,13 +167,25 @@ const FIGURES_LINE =
 // the profile normative (spec 0.1.13): it admits the normative predicate type and spec and still the
 // DRAFT pair, each with its own; the 0.1 record and block schemas are unchanged. And the DRAFT
 // schema gained the evidence member `baseline` and its `countedRuns` (D.13, 2026-11-17), then the
-// evidence member `testPaths` (D.14, 2026-11-18); no other schema changed.
+// evidence member `testPaths` (D.14, 2026-11-18), then the DRAFT block, its `scans`, the evidence
+// member `scanRecords`, and the claim reason `scan_tool_not_in_record` (D.15, 2026-11-24), then the
+// advisory's cited workflow-run coverage (D.11, 2026-11-29), then the evidence member `trailers` and
+// its `trailer` (D.16, 2026-12-11), then the evidence members `sessionLogs` and
+// `pullRequestCommits`, the predicate member `observedClaims` with its digest, and a subject entry
+// per session log (D.17, 2026-12-18), then the predicate member `sourceComparison` with its digest
+// (D.17.8, 2026-12-18; `files_not_read` by the operator's ruling the same day), then the predicate
+// member `sessionLogVerdict` with its digest and an observed claim's one `fail` (D.17.9,
+// 2026-12-19), then the predicate member `reviewChain` with its digest, `$defs/reviewBlock` and the
+// evidence member `reviewCommits` (D.18, 2026-12-19), then the evidence member `agentFiles` (D.18,
+// the agent's own changed files, 2026-12-19), then the predicate member `ciFailures` with its
+// digest (D.19, 2026-12-23). And the 0.1 record schema gained each test-record run's optional `skipped` (spec
+// 0.1.14); no other schema changed.
 const SCHEMA_SHA256: Record<string, string> = {
   'handback-block-0.1.schema.json':
     'f61ddacb345dc9d0529fec2d0e4d2742b9bc6c7f3b7887795f097a9671eab8ff',
-  'record-0.1.schema.json': 'ab2981f637624a9da5d6397669d927a20a7e75d30403ae55ad580ee87d0f6c0b',
+  'record-0.1.schema.json': 'be4cee1c1fd827a519fc97aa555bb95665d8a7994f52789a67b5939f66aba1d6',
   'record-0.2-draft.schema.json':
-    '09e76e1e17097c9256850dc7568e0800a9666e007174483104637b8393a66009',
+    'e84f6b274f7ed0b8038b490208bf8b953e81d39efb2de5858b65dc62d64b6c60',
   'record-gitlab-0.1.schema.json':
     '4e2214e5bb096d968bce886df4d47905a760d3dac5fb83c44c402da886469f95',
   'survey-0.1.schema.json': 'ecf312cf268c6928156bd9986fb95ee1f47c3236394f0e97e144be503298fa3c',
@@ -259,7 +274,7 @@ describe('the record does not change, but for the figure fields', () => {
     expect(COMPARISON_VERSION).toBe('0.5.0');
     expect(a?.pathsAtHead).toEqual([{ path: 'src/z.ts', status: 'ok', object: 'Blob' }]);
     expect(a?.extractor).toEqual(EXTRACTOR);
-    expect(EXTRACTOR.version).toBe('0.1.5');
+    expect(EXTRACTOR.version).toBe('0.1.6');
     expect(a?.advisories.map((x) => [x.kind, x.value, x.observed, x.note])).toEqual([
       ['file_changed', 'src/a.ts', 'src/a.ts', 'agrees'],
       ['file_changed', 'b.ts', 'pkg/b.ts', 'agrees_by_name'],
@@ -288,10 +303,12 @@ describe('the record does not change, but for the figure fields', () => {
     // comparison's name only; this report cites no commit, so no note or `observed` changed.
     // Extractor 0.1.5: the advisory digest moved (2e94790a… before) with the extractor's name and
     // digest only; no advisory of this report changed.
+    // Extractor 0.1.6: the advisory digest moved (f4e20749… before) with the extractor's name and
+    // digest only; no advisory of this report changed.
     expect(record.predicate.digests).toEqual({
       claims: '56cccb4067679d0c95cf609ad87d9ea8eae7198b330baaa9cc0babeb0991b576',
       evidence: '4f508a64cc2f97ef466366f01e6b9491d0f698b43a96817c1a6517e90bcdea09',
-      advisory: 'f4e2074955b32faf05cf42064eb5fd129614fb1a7a404343116317a46861be4c',
+      advisory: 'dfe5419400f27fb3e037196d8b42b9191b9eb90166638fc2542a873f9e375066',
     });
     // Named as extractor 0.1.1 and comparison 0.2.0, with their figures and without the answers
     // 0.3.0 records, the section is byte for byte the one pinned when the figures were published:
@@ -429,3 +446,163 @@ function surfacesOf(record: ReturnType<typeof build>): Record<string, string> {
     mcp: response.slice(0, -1).join('\n'),
   };
 }
+
+// Spec 0.1.14, section 7.5: the line under a JUnit count row names the declared total
+// and the record's executed and skipped test cases; a total that counts the skipped ones says so.
+describe('the line a person reads under a JUnit count row', () => {
+  const junit = {
+    kind: 'junit',
+    workflow: '.github/workflows/ci.yml',
+    job: 'test',
+    artifact: 'junit-report',
+    path: 'packages/bede/junit-test.xml',
+  } as const;
+  const blockOf = (count: number): Block => ({
+    dunstan: '0.1',
+    headCommit: HEAD,
+    filesChanged: ['a.ts'],
+    tests: [{ command: 'pnpm test', count, failures: 0, record: junit }],
+  });
+  const recordOf = (runs: { executed: number; skipped?: number; failed: number }[]): Evidence => ({
+    ...evidence,
+    testRecords: [
+      {
+        record: junit,
+        status: 'ok',
+        runs: runs.map((r, i) => ({ runId: 100 + i, runAttempt: 1, ...r })),
+      },
+    ],
+  });
+  const lineFor = (count: number, e: Evidence, id = 'count:/tests/0/count') => {
+    const b = blockOf(count);
+    const claim = runChecks(b, e, REPO).find((c) => c.id === id) as Claim;
+    return testCountLine(claim, b, e);
+  };
+  const BEDE = recordOf([{ executed: 1067, skipped: 3, failed: 0 }]);
+
+  it('says a total that counts skipped cases is the sum, with all three numbers', () => {
+    expect(lineFor(1070, BEDE)).toBe('declared 1070 = 1067 executed + 3 skipped in the record');
+  });
+
+  it('names all three numbers for a total equal to the executed count', () => {
+    expect(lineFor(1067, BEDE)).toBe(
+      'declared 1067; the record holds 1067 executed and 3 skipped test cases',
+    );
+  });
+
+  it('names all three numbers for a mismatch, and the remedy is the one before', () => {
+    expect(lineFor(1071, BEDE)).toBe(
+      'declared 1071; the record holds 1067 executed and 3 skipped test cases',
+    );
+    const b = blockOf(1071);
+    const claim = runChecks(b, BEDE, REPO).find((c) => c.id === 'count:/tests/0/count') as Claim;
+    expect(claim.reason).toBe('count_mismatch');
+    expect(remedyFor(claim, { hasToken: true, caller: 'cli' })).toBe(
+      remedyFor({ ...claim, observed: 1067 }, { hasToken: true, caller: 'cli' }),
+    );
+  });
+
+  it('gives no line for a failures row, an unsettled row, or a record that holds no skipped count', () => {
+    expect(lineFor(1070, BEDE, 'count:/tests/0/failures')).toBeUndefined();
+    const split = recordOf([
+      { executed: 1067, skipped: 3, failed: 0 },
+      { executed: 1067, skipped: 5, failed: 0 },
+    ]);
+    expect(lineFor(1070, split)).toBeUndefined();
+    expect(lineFor(1070, recordOf([{ executed: 1067, failed: 0 }]))).toBeUndefined();
+    // No test case skipped: the row's declared and observed counts are the whole of it.
+    const none = recordOf([{ executed: 1067, skipped: 0, failed: 0 }]);
+    expect(lineFor(1067, none)).toBeUndefined();
+    expect(lineFor(1070, none)).toBeUndefined();
+  });
+
+  it('the CLI prints it under the row', () => {
+    const record = buildRecord({
+      checker: { name: CHECKER_NAME, version: CHECKER_VERSION, digest: { sha256: '0'.repeat(64) } },
+      report: { sha256: '0'.repeat(64), source: { kind: 'file', locator: 'report.md' } },
+      block: recordBlock(
+        extractHandbackBlock(`\`\`\`dunstan-handback\n${JSON.stringify(blockOf(1070))}\n\`\`\`\n`),
+      ),
+      repository: REPO,
+      evidence: BEDE,
+      rerun: { offline: 'dunstan verify r.json', online: 'dunstan rerun r.json' },
+    });
+    const lines = renderRecord(record, { hasToken: true, caller: 'cli' }).split('\n');
+    const at = lines.findIndex((l) => l.includes('count:/tests/0/count'));
+    expect(lines[at + 1]).toBe('  tests: declared 1070 = 1067 executed + 3 skipped in the record');
+  });
+
+  it('the Action summary renders a passing count row with testCountLine instead of raw JSON', () => {
+    const record = buildRecord({
+      checker: { name: CHECKER_NAME, version: CHECKER_VERSION, digest: { sha256: '0'.repeat(64) } },
+      report: { sha256: '0'.repeat(64), source: { kind: 'file', locator: 'report.md' } },
+      block: recordBlock(
+        extractHandbackBlock(`\`\`\`dunstan-handback\n${JSON.stringify(blockOf(1070))}\n\`\`\`\n`),
+      ),
+      repository: REPO,
+      evidence: BEDE,
+      rerun: { offline: 'dunstan verify r.json', online: 'dunstan rerun r.json' },
+    });
+    const summary = renderSummary({
+      conclusion: 'success',
+      verdict: record.predicate.verdict,
+      title: titleFor(record),
+      record,
+      notes: [],
+    });
+    const row = summary.split('\n').find((l) => l.includes('count:/tests/0/count'));
+    expect(row).toBe(
+      '| <code>count:/tests/0/count</code> | <code>1070</code> | declared 1070 = 1067 executed + 3 skipped in the record | pass |  |',
+    );
+    expect(summary).not.toContain('{"executed":1067,"skipped":3}');
+  });
+
+  it('the Action summary keeps a plain numeric count when no test case was skipped', () => {
+    const none = recordOf([{ executed: 1067, skipped: 0, failed: 0 }]);
+    const record = buildRecord({
+      checker: { name: CHECKER_NAME, version: CHECKER_VERSION, digest: { sha256: '0'.repeat(64) } },
+      report: { sha256: '0'.repeat(64), source: { kind: 'file', locator: 'report.md' } },
+      block: recordBlock(
+        extractHandbackBlock(`\`\`\`dunstan-handback\n${JSON.stringify(blockOf(1067))}\n\`\`\`\n`),
+      ),
+      repository: REPO,
+      evidence: none,
+      rerun: { offline: 'dunstan verify r.json', online: 'dunstan rerun r.json' },
+    });
+    const summary = renderSummary({
+      conclusion: 'success',
+      verdict: record.predicate.verdict,
+      title: titleFor(record),
+      record,
+      notes: [],
+    });
+    const row = summary.split('\n').find((l) => l.includes('count:/tests/0/count'));
+    expect(row).toBe(
+      '| <code>count:/tests/0/count</code> | <code>1067</code> | <code>1067</code> | pass |  |',
+    );
+  });
+
+  it('the Action summary renders a failing count row with skipped cases via testCountLine', () => {
+    const record = buildRecord({
+      checker: { name: CHECKER_NAME, version: CHECKER_VERSION, digest: { sha256: '0'.repeat(64) } },
+      report: { sha256: '0'.repeat(64), source: { kind: 'file', locator: 'report.md' } },
+      block: recordBlock(
+        extractHandbackBlock(`\`\`\`dunstan-handback\n${JSON.stringify(blockOf(1071))}\n\`\`\`\n`),
+      ),
+      repository: REPO,
+      evidence: BEDE,
+      rerun: { offline: 'dunstan verify r.json', online: 'dunstan rerun r.json' },
+    });
+    const summary = renderSummary({
+      conclusion: 'failure',
+      verdict: record.predicate.verdict,
+      title: titleFor(record),
+      record,
+      notes: [],
+    });
+    const row = summary.split('\n').find((l) => l.includes('count:/tests/0/count'));
+    expect(row).toBe(
+      '| <code>count:/tests/0/count</code> | <code>1071</code> | declared 1071; the record holds 1067 executed and 3 skipped test cases | **fail** | <code>count_mismatch</code> |',
+    );
+  });
+});

@@ -1,7 +1,7 @@
 // The values the spec (spec/claim-format.md) names. Each lives here once; the schemas carry the same
 // strings and src/spec/schema.test.ts checks that they agree.
 
-export const SPEC_VERSION = '0.1.13';
+export const SPEC_VERSION = '0.1.14';
 
 // The `dunstan` field a block declares: the spec's major.minor.
 export const BLOCK_VERSION = '0.1';
@@ -10,7 +10,18 @@ export const BLOCK_VERSION = '0.1';
 // (semver item 4), so "0.2" is refused as unsupported_version, not read as a 0.1 block.
 export const SUPPORTED_BLOCK_VERSIONS: readonly string[] = [BLOCK_VERSION];
 
+// DRAFT 0.2.0 (D.15): the `dunstan` member of a DRAFT block, which a checker reads only when asked to
+// (`dunstan check --draft-scans`). It is not `major.minor`, so a checker that reads no DRAFT block
+// finds it a schema_violation of the 0.1 block schema, as before.
+export const DRAFT_BLOCK_VERSION = '0.2-draft';
+
 export const BLOCK_INFO_STRING = 'dunstan-handback';
+
+// DRAFT 0.2.0 (D.18): the info string of a review block, a fence after the handback fence in which a
+// reviewer or the operator declares the commits it pushed after the head the block before it names,
+// and the `dunstanReview` member such a block declares.
+export const REVIEW_BLOCK_INFO_STRING = 'dunstan-review';
+export const REVIEW_BLOCK_VERSION = '0.1';
 
 export const STATEMENT_TYPE = 'https://in-toto.io/Statement/v1';
 
@@ -34,6 +45,9 @@ export const GITLAB_PREDICATE_TYPE = 'https://barglabs.ai/dunstan/record/v0.1-gi
 export const GITLAB_DRAFT_PREDICATE_TYPE = 'https://barglabs.ai/dunstan/record/v0.1-gitlab-draft';
 
 export const BLOCK_SUBJECT_NAME = 'handback-block';
+
+// DRAFT 0.2.0 (D.17): a session log's subject entry is named `session-log:<sessionId>`.
+export const SESSION_LOG_SUBJECT_PREFIX = 'session-log:';
 
 // Namespace for `ssh-keygen -Y sign -n` over a record's JCS bytes.
 export const SIGNATURE_NAMESPACE = 'dunstan-record';

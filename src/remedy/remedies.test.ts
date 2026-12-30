@@ -14,15 +14,18 @@ import {
   remedyFor,
   remedyForReason,
   remedyTable,
+  SESSION_LOG_REMEDIES,
+  sessionLogRemedyFor,
   TESTS_REMEDY_REASONS,
 } from './remedies.js';
 
 const spec = readFileSync(new URL('../../spec/claim-format.md', import.meta.url), 'utf8');
 
 // The reason and verdict columns of section 16's table, with `<...>` placeholders as `*`.
+// The 0.1 table only: it ends where the DRAFT reasons (D.17.4), which no claim row gives, begin.
 function sectionSixteen(): { reason: string; verdict: string }[] {
   const start = spec.indexOf('## 16. Reason codes');
-  const end = spec.indexOf('\n## ', start + 1);
+  const end = spec.indexOf('\n**DRAFT reasons.**', start + 1);
   return spec
     .slice(start, end)
     .split('\n')
@@ -262,5 +265,25 @@ describe('remedyFor', () => {
         caller: 'cli',
       }),
     ).toBeUndefined();
+  });
+});
+
+describe('session-log verdict remedies (DRAFT D.17.9)', () => {
+  it('cover head_not_in_session_logs in every context, naming no flag, and leave the survey table alone', () => {
+    expect(Object.keys(SESSION_LOG_REMEDIES)).toEqual(['head_not_in_session_logs']);
+    for (const context of CONTEXTS) {
+      const line = sessionLogRemedyFor('head_not_in_session_logs', context);
+      expect(line).toBe(
+        'Give the log of the session that made the head commit, or add a dunstan-handback block to the report.',
+      );
+      expect(line).not.toMatch(FLAG);
+      expect(remedyTable(context)).not.toHaveProperty('head_not_in_session_logs');
+    }
+  });
+
+  it('give no line for the other reasons a session-log verdict carries', () => {
+    const context = { hasToken: true, caller: 'cli' } as const;
+    expect(sessionLogRemedyFor('commit_not_in_pull_request', context)).toBeUndefined();
+    expect(sessionLogRemedyFor('commit_format_differs', context)).toBeUndefined();
   });
 });

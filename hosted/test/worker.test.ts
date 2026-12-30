@@ -13,25 +13,31 @@ import {
   type Request as MiniflareRequest,
   Response as MiniflareResponse,
 } from 'miniflare';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { fakeGitHub } from '../../src/__tests__/fake-github.js';
 import { verifyRecord } from '../../src/record/verify.js';
 import { parseStrictJson } from '../../src/spec/json.js';
 import { buildHosted, type HostedBuild } from '../build/build.js';
 import { setRetentionSql } from '../scripts/set-retention.js';
+import { AUTOMATIC_CRON } from '../src/app.js';
 import type { Database, RecordBucket } from '../src/env.js';
 import { checkRoute } from '../src/transport.js';
 import { webhookSignature } from '../src/webhook.js';
 import {
   appKey,
   fakeNetwork,
+  HEAD,
   INSTALLATION,
   installationPayload,
   issueKey,
   migrate,
   PR,
+  postedFixtureLog,
+  postedLog,
   REPO,
   ROOT,
   recordedGitHub,
+  SESSION_LOG_ROOT,
   SIGNER,
   scenarioReport,
   sshSigningKey,
@@ -47,6 +53,7 @@ let DB: Database;
 let RECORDS: RecordBucket;
 const signing = sshSigningKey();
 const outbound: { method: string; url: string; accept: string | null; body?: string }[] = [];
+let customGitHub: typeof fetch | null = null;
 
 function wranglerSetting(name: string): string {
   const toml = readFileSync(join(ROOT, 'hosted/wrangler.toml'), 'utf8');
@@ -118,7 +125,11 @@ beforeAll(async () => {
         accept: request.headers.get('accept'),
         ...(body === undefined ? {} : { body }),
       });
-      const answer = await github.fetch(request.url, {
+      const target =
+        customGitHub !== null && !new URL(request.url).pathname.startsWith('/app/')
+          ? customGitHub
+          : github.fetch;
+      const answer = await target(request.url, {
         method: request.method,
         headers: Object.fromEntries(request.headers),
         ...(body === undefined ? {} : { body }),
@@ -144,8 +155,8 @@ describe('the built Worker on the Workers runtime', () => {
     expect(status).toBe(200);
     expect(body).toEqual({
       status: 'ok',
-      checker: { name: 'dunstan', version: '0.1.26', digest: { sha256: built.digest } },
-      spec: '0.1.13',
+      checker: { name: 'dunstan', version: '0.1.36', digest: { sha256: built.digest } },
+      spec: '0.1.14',
     });
   });
 
@@ -208,6 +219,86 @@ describe('the built Worker on the Workers runtime', () => {
     }
     expect(await stored(`records/${INSTALLATION}/`)).toEqual([
       `records/${INSTALLATION}/${body.id as string}.json`,
+    ]);
+  });
+
+  // Stage 3: session logs posted inline are read in the Worker by the CLI's extractor, the record is
+  // a DRAFT 0.2.0 record, the bundle carries the DRAFT record schema, and no request is made for a
+  // log: its uri is a name only.
+  it('checks a pull request with a session log posted inline, fetching nothing for it', async () => {
+    expect(readFileSync(built.checkerPath, 'utf8')).toContain('"record-0.2-draft.schema.json":');
+    const key = await issueKey(DB);
+    outbound.length = 0;
+    const log = postedFixtureLog(
+      'cursor-commands.json',
+      'https://logs.example.com/runs/812/cursor-commands.json',
+    );
+    const { status, body } = await call('/v0.1/check', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${key}` },
+      body: JSON.stringify({
+        repository: REPO,
+        pullRequest: PR,
+        report: scenarioReport(),
+        sessionLogs: [log],
+        sessionLogRoot: SESSION_LOG_ROOT,
+      }),
+    });
+    expect(status).toBe(200);
+    const record = parseStrictJson(body.record as string) as {
+      predicateType: string;
+      predicate: { evidence: { sessionLogs: { sha256: string }[] } };
+    };
+    expect(record.predicateType).toBe('https://barglabs.ai/dunstan/record/v0.2-draft');
+    expect(record.predicate.evidence.sessionLogs.map((s) => s.sha256)).toEqual([log.sha256]);
+    expect(verifyRecord(record).problems).toEqual([]);
+    expect(body.rerun).toMatchObject({ sessionLogs: ['cursor-commands.json'] });
+    expect(outbound.some((r) => r.url.includes('logs.example.com'))).toBe(false);
+    for (const r of outbound) {
+      expect(() => checkRoute(r.method, r.url, r.body, r.accept)).not.toThrow();
+    }
+  });
+
+  it('checks a body just under 16 MiB, three logs near 4 MiB each, on the Workers runtime', async () => {
+    // The largest request the API admits, through workerd: the body's text, its parse and each
+    // decoded log are held as check.ts's MAX_REQUEST_WITH_SESSION_LOGS_BYTES comment counts them.
+    // Miniflare does not hold an isolate to production's 128 MB, so this pins that such a request
+    // is read, decoded and checked here; the live check after deploy measures the memory.
+    const MiB = 1024 * 1024;
+    const logOfSize = (size: number, id: string) => {
+      const head = `{"sessionId":"${id}","provider":{"harness":{"name":"cursor"}},"timeline":[],"pad":"`;
+      return new TextEncoder().encode(`${head}${'a'.repeat(size - head.length - 2)}"}`);
+    };
+    const key = await issueKey(DB);
+    const request = (third: number) => ({
+      repository: REPO,
+      pullRequest: PR,
+      report: scenarioReport(),
+      sessionLogs: [
+        postedLog(logOfSize(4 * MiB, 'big-1'), 'big-1.json'),
+        postedLog(logOfSize(4 * MiB, 'big-2'), 'big-2.json'),
+        postedLog(logOfSize(third, 'big-3'), 'big-3.json'),
+      ],
+    });
+    // The third log's size that brings the body to 16 MiB less 16 KiB.
+    const fixed = JSON.stringify(request(300)).length - 400;
+    const third = Math.floor(((16 * MiB - 16 * 1024 - fixed) / 4) * 3);
+    const body = JSON.stringify(request(third));
+    expect(body.length).toBeGreaterThan(16 * MiB - 32 * 1024);
+    expect(body.length).toBeLessThanOrEqual(16 * MiB);
+    const answer = await call('/v0.1/check', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${key}` },
+      body,
+    });
+    expect(answer.status).toBe(200);
+    const record = parseStrictJson(answer.body.record as string) as {
+      predicate: { evidence: { sessionLogs: { sessionId: string }[] } };
+    };
+    expect(record.predicate.evidence.sessionLogs.map((s) => s.sessionId)).toEqual([
+      'big-1',
+      'big-2',
+      'big-3',
     ]);
   });
 
@@ -283,5 +374,134 @@ describe('the built Worker on the Workers runtime', () => {
     await DB.prepare(setRetentionSql(INSTALLATION, 0)).run();
     await worker.scheduled({ cron: '17 3 * * *' });
     expect(await stored()).toEqual([]);
+  });
+
+  // Automatic records through both of the Worker's own entries: behind the answer to the webhook
+  // (waitUntil) and by the five-minute cron, under the name Cloudflare calls it by.
+  it('makes automatic records behind the webhook and by the cron wrangler.toml sets', async () => {
+    expect(wranglerSetting('crons')).toContain(JSON.stringify(AUTOMATIC_CRON));
+    const at = new Date().toISOString();
+    await DB.prepare(setRetentionSql(INSTALLATION, 90)).run();
+    await DB.prepare("UPDATE installations SET plan = 'pro' WHERE id = ?").bind(INSTALLATION).run();
+    await DB.prepare(
+      'INSERT INTO automatic_repositories (installation_id, repository_id, repository, mode, ' +
+        "enabled_at, updated_at) VALUES (?, 1296269, ?, 'every', ?, ?)",
+    )
+      .bind(INSTALLATION, REPO, at, at)
+      .run();
+    const waiting = async () =>
+      (await DB.prepare('SELECT COUNT(*) AS n FROM automatic_checks').first<{ n: number }>())?.n;
+    const answers = recordedGitHub();
+    const pull = JSON.parse(answers.get(`GET /repos/${REPO}/pulls/${PR}`)?.body ?? '{}');
+    answers.set(`GET /repos/${REPO}/pulls/${PR}`, {
+      status: 200,
+      body: JSON.stringify({
+        ...pull,
+        body: scenarioReport(),
+        state: 'closed',
+        merged_at: '2026-10-04T11:59:00Z',
+      }),
+    });
+    customGitHub = fakeNetwork(answers).fetch;
+    try {
+      const before = await stored(`records/${INSTALLATION}/`);
+      const delivered = await deliver('pull_request', {
+        action: 'closed',
+        installation: { id: INSTALLATION },
+        repository: { id: 1296269, full_name: REPO },
+        pull_request: { number: PR, merged: true, head: { sha: HEAD } },
+      });
+      expect(delivered.status).toBe(202);
+      await vi.waitFor(async () => expect(await waiting()).toBe(0), { timeout: 20_000 });
+      expect(await stored(`records/${INSTALLATION}/`)).toHaveLength(before.length + 1);
+
+      await DB.prepare('DELETE FROM claim_meter_prs').run();
+      await DB.prepare(
+        'INSERT INTO automatic_checks (installation_id, repository_id, repository, pull_number, ' +
+          'head_sha, next_attempt_at, created_at) VALUES (?, 1296269, ?, ?, ?, ?, ?)',
+      )
+        .bind(INSTALLATION, REPO, PR, HEAD, at, at)
+        .run();
+      const worker = (await mf.getWorker()) as unknown as {
+        scheduled(options: { cron: string }): Promise<unknown>;
+      };
+      await worker.scheduled({ cron: AUTOMATIC_CRON });
+      await vi.waitFor(async () => expect(await waiting()).toBe(0), { timeout: 20_000 });
+      expect(await stored(`records/${INSTALLATION}/`)).toHaveLength(before.length + 2);
+    } finally {
+      customGitHub = null;
+      await DB.prepare('DELETE FROM automatic_repositories').run();
+      await DB.prepare("UPDATE installations SET plan = 'operator' WHERE id = ?")
+        .bind(INSTALLATION)
+        .run();
+    }
+  }, 60_000);
+
+  // DRAFT D.18: the built Worker validates review blocks (valid and invalid) in workerd using the
+  // precompiled validator — never Ajv runtime compilation — and every outbound read passes checkRoute.
+  it('validates and checks dunstan-review blocks on the Workers runtime without runtime compilation', async () => {
+    expect((await deliver('installation', installationPayload('created'))).status).toBe(202);
+    const key = await issueKey(DB);
+    const caseJson = JSON.parse(
+      readFileSync(join(ROOT, 'fixtures/review-blocks/03-one-review-commit/case.json'), 'utf8'),
+    ) as { report: string[]; scenario: Parameters<typeof fakeGitHub>[0] };
+    customGitHub = fakeGitHub(caseJson.scenario).fetch;
+    try {
+      outbound.length = 0;
+      const valid = await call('/v0.1/check', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${key}` },
+        body: JSON.stringify({
+          repository: REPO,
+          pullRequest: 7,
+          report: caseJson.report.join('\n'),
+        }),
+      });
+      expect(valid.status).toBe(200);
+      expect(valid.body.verdict).toBe('pass');
+      const record = parseStrictJson(valid.body.record as string) as {
+        predicateType: string;
+        predicate: { reviewChain?: { held: boolean; commits: number; declaredByReview: string[] } };
+      };
+      expect(record.predicateType).toBe('https://barglabs.ai/dunstan/record/v0.2-draft');
+      expect(record.predicate.reviewChain).toMatchObject({
+        held: true,
+        commits: 1,
+        declaredByReview: ['src/review.ts'],
+      });
+      expect(verifyRecord(record).problems).toEqual([]);
+      for (const r of outbound) {
+        expect(() => checkRoute(r.method, r.url, r.body, r.accept)).not.toThrow();
+      }
+
+      // An invalid review block must also validate cleanly in workerd without throwing on new Function,
+      // and must trigger zero review-commit or compare reads.
+      outbound.length = 0;
+      const invalidReport = [
+        '```dunstan-handback',
+        '{"dunstan":"0.1","headCommit":"a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1","filesChanged":["src/a.ts"]}',
+        '```',
+        '```dunstan-review',
+        '{"dunstanReview":"0.1","fromCommit":"a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1","headCommit":"b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1","commits":[{"sha":"b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1","pushedBy":"reviewer"}]}',
+        '```',
+      ].join('\n');
+      const invalid = await call('/v0.1/check', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${key}` },
+        body: JSON.stringify({ repository: REPO, pullRequest: 7, report: invalidReport }),
+      });
+      expect(invalid.status).toBe(200);
+      const invRecord = parseStrictJson(invalid.body.record as string) as {
+        predicate: { reviewChain?: { held: boolean; blocks: { status: string }[] } };
+      };
+      expect(invRecord.predicate.reviewChain?.held).toBe(false);
+      expect(invRecord.predicate.reviewChain?.blocks[0]?.status).toBe('invalid');
+      expect(verifyRecord(invRecord).problems).toEqual([]);
+      expect(outbound.some((r) => r.url.includes('/commits/') || r.url.includes('/compare/'))).toBe(
+        false,
+      );
+    } finally {
+      customGitHub = null;
+    }
   });
 });

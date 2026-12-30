@@ -48,7 +48,24 @@ export type Reference =
   | { issue: string; relation: 'closes' | 'cites' }
   | { commit: string; relation: 'cites' };
 
+// DRAFT 0.2.0 only (D.15): a SARIF 2.1.0 file a CI run published, named as a `junit` record is.
+export interface SarifRecord {
+  kind: 'sarif';
+  workflow: string;
+  job: string;
+  artifact: string;
+  path: string;
+}
+
+// DRAFT 0.2.0 only (D.15): the number of findings the agent says `tool` reports at the head.
+export interface ScanClaim {
+  tool: string;
+  findings: number;
+  record: SarifRecord | LocalRecord | OtherRecord;
+}
+
 export interface Block {
+  // "0.1", or "0.2-draft" for a DRAFT block (D.15), which a checker reads only when asked to.
   dunstan: string;
   headCommit: string;
   filesChanged: string[];
@@ -57,6 +74,8 @@ export interface Block {
   references?: Reference[];
   mergedAt?: string;
   deployedAt?: { at: string; environment: string };
+  // DRAFT 0.2.0 only (D.15). A 0.1 block with it is invalid.
+  scans?: ScanClaim[];
 }
 
 // A section the checker could not use (spec section 6, "Read status").
@@ -151,10 +170,13 @@ export type CheckRunsEvidence =
   | { status: 'ok'; commit: string; excludedIds: number[]; runs: CheckRun[] }
   | Unread;
 
+// `skipped` (spec 0.1.14) is the run's test cases with a `skipped` child. A record written before
+// 0.1.14 has none, and its count rows are decided on `executed` alone, as they were.
 export interface TestRecordRun {
   runId: number;
   runAttempt: number;
   executed: number;
+  skipped?: number;
   failed: number;
 }
 
@@ -162,7 +184,8 @@ export type TestRecordEvidence =
   | { record: JunitRecord; status: 'ok'; runs: TestRecordRun[] }
   | ({ record: JunitRecord } & Unread);
 
-// DRAFT 0.2.0 only (D.13): a candidate run's counts with its skipped test cases.
+// A candidate run's counts with its skipped test cases always read: the 0.1 reader's, and a
+// baseline's (DRAFT 0.2.0, D.13).
 export interface CountedRun extends TestRecordRun {
   skipped: number;
 }
@@ -177,6 +200,36 @@ export interface BaselineEvidence {
   baseSha: string | null;
   testRecords: { record: JunitRecord; head: CountedRuns; base: CountedRuns }[];
 }
+
+// DRAFT 0.2.0 only (D.15): one SARIF `run` in a file, as a checker reads it: the driver's name and
+// version, and the results that have no accepted suppression, counted in total, per level and per
+// rule id. Nothing else in the file is read.
+export interface ScanLevels {
+  error: number;
+  warning: number;
+  note: number;
+  none: number;
+}
+
+export interface ScanTool {
+  name: string;
+  version: string | null;
+  findings: number;
+  byLevel: ScanLevels;
+  // In code-unit order of ruleId, a result with no ruleId first as null.
+  ruleIds: { ruleId: string | null; count: number }[];
+}
+
+// One candidate run's SARIF file: one entry per SARIF `run`, in file order.
+export interface ScanRun {
+  runId: number;
+  runAttempt: number;
+  tools: ScanTool[];
+}
+
+export type ScanRecordEvidence =
+  | { record: SarifRecord; status: 'ok'; runs: ScanRun[] }
+  | ({ record: SarifRecord } & Unread);
 
 export type DeploymentRelation = 'head' | 'merge' | 'descendant' | 'unrelated' | 'unknown';
 
@@ -238,6 +291,36 @@ export interface ItemsEvidence {
   tests: { status: 'ok'; entries: TestItem[] } | ItemsUnread;
 }
 
+// DRAFT 0.2.0 only (D.16): the trailers a commit message's body declares, three keys only, as the
+// commit wrote them. Context: no claim row reads them, and nothing a trailer names is fetched.
+export type TrailerKey = 'Agent-Logs-Url' | 'Co-Authored-By' | 'Assisted-by';
+
+export interface Trailer {
+  key: TrailerKey;
+  // As written, unfolded and trimmed; at most 500 characters (code points).
+  value: string;
+  // An Agent-Logs-Url whose value is not an absolute https URL, or was cut.
+  note?: 'not a link';
+}
+
+export interface CommitTrailers {
+  commit: string;
+  // The kept trailers, in message order: at least one, at most 20.
+  trailers: Trailer[];
+  // What the limits left out: trailers of the three keys past the 20th, and characters cut.
+  leftOut: { trailers: number; characters: number };
+}
+
+export type TrailersEvidence =
+  // Each commit of the pull request that has a kept trailer, in the order GitHub lists them.
+  | { status: 'ok'; commits: CommitTrailers[] }
+  | {
+      status: 'unreadable';
+      source: 'pull_request_commits';
+      // A page that failed or answered in another shape, or a list short of GitHub's count.
+      reason: 'read_failed' | 'commits_short_of_total';
+    };
+
 export interface Evidence {
   pullRequest: PullRequestEvidence;
   files?: FilesEvidence;
@@ -252,7 +335,174 @@ export interface Evidence {
   // DRAFT 0.2.0 only (D.14): the test file patterns the consumer gave the checker. Never read from
   // the repository; no claim row reads them.
   testPaths?: { patterns: string[] };
+  // DRAFT 0.2.0 only (D.15): per distinct `sarif` record a DRAFT block's `scans` names, its
+  // candidate runs at the head. Read only for a DRAFT block.
+  scanRecords?: ScanRecordEvidence[];
+  // DRAFT 0.2.0 only (D.16): the commits' declared trailers, read only when the consumer asks.
+  // Never evidence for a claim row: no row reads them.
+  trailers?: TrailersEvidence;
+  // DRAFT 0.2.0 only (D.17): one entry per session log the consumer gave, in the order given. Only
+  // the tool events a rule read, never a prompt, a response, a command string, an absolute path or
+  // a hash value. No claim row reads it; observed claims are recomputed from it.
+  sessionLogs?: SessionLogEntry[];
+  // DRAFT 0.2.0 only (D.17): the pull request's commits, read as the close rows read them, only
+  // when a session log names a 40-hex commit that is not the head.
+  pullRequestCommits?: CloseBaseEvidence;
+  // DRAFT 0.2.0 only (D.18): the commits from the handback block's head to the pull request's head,
+  // read only when a review block is found. No claim row reads it except as D.18's chain gives.
+  reviewCommits?: ReviewCommitsEvidence;
+  // DRAFT 0.2.0 only (D.18): the agent's own changed files, from the comparison of the pull
+  // request's base with the handback block's head, read beside `reviewCommits`. Only the chain rule
+  // reads it: a path the agent changed is never declared by review.
+  agentFiles?: AgentFilesEvidence;
   sources: Source[];
+}
+
+// DRAFT 0.2.0 only (D.18): the agent's own comparison, `base...head`, where `base` is the pull
+// request's `base.sha` and `head` the handback block's head. The record keeps the smallest part of
+// it the chain rule needs: whether the file list was read in full (`complete`: false when GitHub
+// gives no `files` list, or lists 300, its limit), and which of the paths the found review blocks
+// list are among the agent's changed files (a renamed file under both its names), in code-unit
+// order. Never the other paths, a patch or a message.
+export type AgentFilesEvidence =
+  | {
+      status: 'ok';
+      base: string;
+      head: string;
+      complete: boolean;
+      listedByReview: string[];
+    }
+  | { status: 'unreadable'; source: 'compare' }
+  | { status: 'unpopulated'; field: 'base.sha' };
+
+// DRAFT 0.2.0 only (D.18): one commit of the comparison from the handback block's head to the pull
+// request's head: its parents, and for a pull request commit that is not a merge of the base, the
+// paths it changes as GitHub's commit API lists them (a renamed file under its new path), in
+// code-unit order, and whether that list was read in full.
+export interface ReviewCommit {
+  sha: string;
+  parents: string[];
+  files?: string[];
+  filesComplete?: boolean;
+}
+
+export type ReviewCommitsEvidence =
+  | {
+      status: 'ok';
+      from: string;
+      to: string;
+      // GitHub's status of the comparison from...to: `ahead` when `from` is an ancestor of `to`.
+      comparison: 'ahead' | 'behind' | 'identical' | 'diverged';
+      // false when the comparison lists fewer commits than the total GitHub gives for it.
+      complete: boolean;
+      // The pull request's commits, read in full (section 7.4), in code-unit order.
+      pullRequestCommits: string[];
+      // The comparison's commits in the order GitHub lists them, oldest first.
+      commits: ReviewCommit[];
+    }
+  | { status: 'unreadable'; source: 'compare' | 'pull_request_commits' | 'commit' };
+
+// DRAFT 0.2.0 only (D.17): a session log, as the record keeps it.
+export type CommandClass = 'test' | 'build' | 'lint' | 'unclassified';
+
+export interface SessionLogPath {
+  // The path relative to the repository root, or null for a path the root does not map.
+  repoPath: string | null;
+  // Whether the log gave a hash for the path. The hash itself is never recorded.
+  hashGiven: boolean;
+}
+
+export interface SessionLogEvent {
+  eventId: string | null;
+  event: 'preToolUse' | 'postToolUse';
+  toolName: string | null;
+  toolUseId: string | null;
+  // A shell event: the command's class and the id of the pattern that matched it, never the command.
+  class?: CommandClass;
+  pattern?: string;
+  // A write event: the paths it wrote.
+  paths?: SessionLogPath[];
+  // A write: the event is its postToolUse. A shell command: a postToolUse of its id exists.
+  completed: boolean;
+}
+
+export interface SessionLogEntry {
+  sessionId: string;
+  parentSessionId: string | null;
+  // SHA-256 over the log file's bytes as read.
+  sha256: string;
+  // Harness, agent and model names, as the log gives them.
+  provider: { harness: string | null; agent: string | null; models: string[] };
+  adapter: { name: string; version: string } | null;
+  rules: { version: string; sha256: string };
+  events: SessionLogEvent[];
+  // Each affectedEntities gitCommit: 40 or 64 lowercase hex as given, null for any other form.
+  commits: (string | null)[];
+  counts: {
+    events: Record<string, number>;
+    unmappedPaths: number;
+    unclassifiedCommands: number;
+    unsupportedEvents: number;
+    notCompletedWrites: number;
+  };
+}
+
+export type ObservedKind = 'file_written' | 'command_run' | 'commit_produced';
+
+// DRAFT 0.2.0 only (D.17): a claim observed in a session log. `fail` only for a commit_produced a
+// fully read commit list lacks (D.17.9). Never a claim row; part of the record's verdict only through
+// `sessionLogVerdict`, when the block is missing.
+export interface ObservedClaim {
+  id: string;
+  kind: ObservedKind;
+  sessionId: string;
+  eventId: string | null;
+  value: string | null;
+  verdict: 'pass' | 'fail' | 'unverifiable';
+  reason?: string;
+}
+
+// DRAFT 0.2.0 only (D.17.9): the verdict of a pull request with session logs and no block, from the
+// logs an adapter read. `reasons` is sorted and de-duplicated, and empty on `pass`.
+export interface SessionLogVerdict {
+  verdict: 'pass' | 'fail' | 'unverifiable';
+  reasons: string[];
+}
+
+export type SourceComparisonKind =
+  | 'declared_not_written'
+  | 'written_not_declared'
+  | 'files_not_read'
+  | 'tests_declared_no_test_command'
+  | 'head_not_in_logs';
+
+// DRAFT 0.2.0 only (D.17.8): where a found block and the session logs differ. Context, never a
+// verdict: no entry enters the record's verdict, its claim rows or its observed claims.
+export interface SourceComparison {
+  kind: SourceComparisonKind;
+  // The path, the reason for files_not_read, the block's head commit, or null for
+  // tests_declared_no_test_command.
+  value: string | null;
+  sessionIds: string[];
+}
+
+// DRAFT 0.2.0 only (D.19): a CI failure at the declared head, and whether the block declares it. A
+// counted check run (section 7.5) that completed with a conclusion outside the closed list of
+// conclusions that do not fail, or a candidate run of a declared `junit` record with failed test
+// cases. `declared`: the block declares `checks` (a check run), or the record's `tests` entry
+// declares `failures` (a record); the claim rows settle those.
+export type CiFailure =
+  | { kind: 'check_run'; id: number; name: string; conclusion: string | null; declared: boolean }
+  | { kind: 'test_record'; record: JunitRecord; runId: number; failed: number; declared: boolean };
+
+// DRAFT 0.2.0 only (D.19): the finding `dunstan check --ci-failures` records beside the verdict and
+// never in it. `reason` only on `unverifiable`. `countedCheckRuns` is null when the check runs could
+// not be counted (unread or absent).
+export interface CiFailures {
+  state: 'not_declared' | 'unverifiable' | 'declared' | 'none';
+  reason?: string;
+  countedCheckRuns: number | null;
+  failures: CiFailure[];
 }
 
 export type CheckName = 'head' | 'scope' | 'reference' | 'count' | 'time';

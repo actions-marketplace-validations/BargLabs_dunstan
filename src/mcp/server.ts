@@ -231,7 +231,10 @@ export async function checkHandback(
       'pass exactly one of block (the handback block as a JSON object) or report (text carrying one dunstan-handback fence)',
     );
   }
-  const outPath = input.outPath === undefined ? undefined : resolve(input.outPath);
+  // The plugin starts the server outside the session's folder and names that folder here
+  // (plugins/dunstan/mcp/start.mjs); any other client starts it where relative paths are from.
+  const from = options.env.DUNSTAN_MCP_DIRECTORY || '.';
+  const outPath = input.outPath === undefined ? undefined : resolve(from, input.outPath);
   if (outPath !== undefined && existsSync(outPath)) {
     throw new InputError(`${outPath} exists; the tool never overwrites a file`);
   }
@@ -278,6 +281,8 @@ export async function checkHandback(
     checker: checkerIdentity(options.artifact),
     recordFile: basename(recordFile),
     ...(testPaths === undefined ? {} : { testPaths }),
+    // DRAFT D.18: review blocks after the handback block in a report given as text.
+    reviewBlocks: true,
   });
   const serialized = serializeRecord(record);
   if (outPath !== undefined) writeFileSync(outPath, serialized, { flag: 'wx' });

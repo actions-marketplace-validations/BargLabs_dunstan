@@ -1,5 +1,20 @@
 # Declare before done
 
+To check a pull request from the Claude Code session that made it, with no block at all, run this in
+the repository once the pull request is open and pushed:
+
+```sh
+DUNSTAN_KEY=... npx -y dunstan send
+```
+
+Or let the Claude Code plugin run it for you after each push
+([`hosted.md`](hosted.md#without-typing-it)).
+
+It trims each session on your machine and sends no prompt, answer, file content, tool output,
+command text or path outside the repository; `dunstan send --dry-run` shows exactly what would go
+and sends nothing. See [Check a pull request from your agent's log](#check-a-pull-request-from-your-agents-log).
+The rest of this page is the longer way, which the verdict can hold to more: a declared block.
+
 Dunstan checks what a handback block declares, exactly, against the repository's record. It does
 not check prose. A claim made only in a sentence ("all tests pass", "also fixed docs/usage.md") is
 never held to the record.
@@ -64,7 +79,7 @@ the artifact `dunstan-junit`, holding `junit.xml`, which are the two defaults `-
 ## `dunstan template`
 
 ```sh
-dunstan template [--base <ref>]
+dunstan template [--base <ref>] [--allow-detached]
                  [--tests-ci --tests-command <cmd> --tests-workflow <path> --tests-job <name>
                   [--tests-artifact <name>] [--tests-artifact-path <path>] [--repo <owner/name>]
                 | --tests-ci --gitlab-project <namespace/project> --mr <iid> [--gitlab-host <host>]
@@ -91,12 +106,17 @@ the GitLab merge request's head pipeline (GitLab profile 0.1).
 
 The block describes the local HEAD. Pushing more commits makes it stale, and the gate then reports
 `head_mismatch`, which is correct: run `dunstan template` again after the last push. Changes that are
-not committed are not in the block; the notes say when the working tree has some.
+not committed are not in the block; the notes say when the working tree has some. Untracked files
+(`??` in `git status`) are not in the block either, and do not make it wrong: when they are all
+there is, the note gives their count and says so; beside changes that are not committed, it gives
+their count after the note on those. Ignored files are never counted.
 
 It fails loud and never invents. With no git repository, a HEAD that cannot be read (no commit yet),
-a detached HEAD, a base that does not resolve, or no merge base, it exits 3, names the cause and
-prints no block. Git runs with an argument vector, never through a shell. The block is read back as
-the gate reads one before it is printed, so a template is never an invalid block.
+a detached HEAD (unless `--allow-detached` is given), a base that does not resolve, or no merge base,
+it exits 3, names the cause and prints no block. `--allow-detached` is for explicitly rebuilding a
+block at a historical commit; its note identifies the branch as `detached HEAD <sha>`. Git runs with
+an argument vector, never through a shell. The block is read back as the gate reads one before it is
+printed, so a template is never an invalid block.
 
 With `--tests-ci`, when no single count settles (no token, HEAD on no remote-tracking branch, CI not
 finished, no run uploaded the record, runs that disagree, an artifact that cannot be read; on
@@ -143,7 +163,7 @@ with two choices, declare it in the block or reword it if it is not a claim abou
   written to a record. It exits 0 whatever it finds; only a report that cannot be read exits 3.
 - It runs offline and needs no pull request.
 - The output is labelled with the extractor's version and its measured precision, read from the
-  published figures. The extractor that runs, 0.1.5, has no precision measured on real pull
+  published figures. The extractor that runs, 0.1.6, has no precision measured on real pull
   requests, so the label says "precision unmeasured".
 - An empty list is not a check of the prose. The extractor proposes only the claims its grammar
   binds, and misses many; the author still reads their own report.
@@ -173,7 +193,7 @@ Moved the retry logic into src/net/retry.ts and updated docs/usage.md. Fixes #12
 `dunstan suggest --report-file report.md` prints:
 
 ~~~text
-suggestions from the prose extractor (0.1.5, precision unmeasured)
+suggestions from the prose extractor (0.1.6, precision unmeasured)
 Not a verdict: nothing here passes or fails, and nothing is written to a record.
 block: found
 
@@ -201,3 +221,59 @@ runs `dunstan template --tests-ci` once CI has finished, so the block declares t
 recorded and the gate checks them against that run; if the 42 came from a local run, it declares
 that run with `--tests-local` and says CI publishes no test record. A suggestion that stays is still
 only a suggestion: the gate checks the block, and the prose remains the author's to stand behind.
+
+## Check a pull request from your agent's log
+
+DRAFT 0.2.0 (spec D.17.10). With no handback block, a Claude Code session's own transcript can
+still be checked. The one line, on the machine the agent ran on, in the repository, after the pull
+request is pushed:
+
+```sh
+DUNSTAN_KEY=... npx -y dunstan send
+```
+
+It finds the pull request (with `gh`, or `--pr <n>`). It sends the sessions Claude Code kept for
+this repository that made a commit on the branch or wrote a file it changes, or the `--from
+<transcript.jsonl>` files you name. Each is trimmed in memory, as below. It prints what will be
+sent, then posts one request to the hosted check and prints the verdict. `--dry-run` stops after
+printing and needs no key. The key is read from `DUNSTAN_KEY` only and is never printed. Which
+sessions, the limits, each answer and its exit code: [`hosted.md`](hosted.md#sending-a-claude-code-session).
+
+The longer way, with no hosted service: convert the transcript yourself, then give the log it
+writes to `dunstan check`:
+
+```sh
+dunstan session-log --from ~/.claude/projects/<project>/<session>.jsonl --out session.json
+dunstan check --repo example-org/example-repo --pr 7 --report-pr-body --session-log session.json
+```
+
+`dunstan session-log` reads the transcript and local git, and nothing else: no network and no
+model. `--repo-root` defaults to the root of the repository you run it in, and `--base` to the
+remote's default branch, as `dunstan template` finds it. It prints the session id, the number of
+writes and commands, the paths outside the repository it dropped, the commits it named, and the
+size before and after.
+
+The log it writes keeps no prompt, answer, thinking, file content, tool output or command text. A
+command is kept as its class (`test`, `build`, `lint` or unclassified); a path inside the
+repository becomes relative to its root, and a path outside it is dropped. So a secret typed on a
+command line does not leave your machine.
+
+It names a commit only when git confirms it: each commit between the merge base and `HEAD` whose
+committer time falls inside one of the session's shell calls, from the call's start to its result,
+to the whole second git keeps. A commit amended or rebased away is not on the branch, so it is not
+named, and a commit you make yourself outside the agent's shell calls is not named either. Two
+things it cannot tell: a commit you make while one of the agent's shell calls is running, a long
+test run included, is counted as the session's, and so is every commit a rebase run inside a shell call rewrites.
+
+One transcript gives one log. For several sessions, run `dunstan session-log` once per transcript
+and give every log to `dunstan check`, with `--session-log` once each. Each session names the
+commits its own shell calls made: if one session wrote the files and another committed them, the
+check passes with both logs given.
+
+`dunstan check --session-log` refuses a transcript given straight to it, and prints the
+`dunstan session-log` line to run: `check` does not convert one, because converting reads a git
+checkout and `check` needs none.
+
+A `pass` from logs shows that the pull request's head commit came from a logged session and that no
+commit a log names is missing from the pull request. It does not check test counts, and it does not
+read the report's prose.

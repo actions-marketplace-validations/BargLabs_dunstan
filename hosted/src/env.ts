@@ -12,11 +12,13 @@ export interface StoredObjectBody extends StoredObject {
 }
 
 export interface RecordBucket {
+  // R2 answers the object it stored, `uploaded` by its own clock; null only for a conditional put
+  // whose condition failed, which the hosted code never makes.
   put(
     key: string,
     value: string,
     options?: { httpMetadata?: { contentType?: string } },
-  ): Promise<unknown>;
+  ): Promise<StoredObject | null>;
   get(key: string): Promise<StoredObjectBody | null>;
   delete(keys: string | string[]): Promise<void>;
   list(options?: {
@@ -56,6 +58,10 @@ export interface Env {
   RECORD_SIGNING_KEY: string;
   // The principal records are signed as; docs/security/record-signers lists its key.
   RECORD_SIGNER: string;
+  // An override of the agent-account list for selection signal A: a JSON list of GitHub logins
+  // (selection.ts). A plain variable the operator may set. Unset or empty, the Worker reads the
+  // published list, hosted/agent-accounts.json, from its build; set but invalid, A is not read.
+  AGENT_ACCOUNTS?: string;
 }
 
 export interface ScheduledContext {

@@ -2,15 +2,19 @@
 // a token from GITHUB_TOKEN; no `gh`, so it runs where the GitHub CLI is absent. It reads metadata
 // only: pull request state, file lists, commit ids, check runs, closing references, who closed a
 // `closes` target (spec 0.1.4), JUnit test-report counts and deployments, and, for advisories only,
-// the type of the object at a path (comparison 0.3.0). It never reads a repository file.
+// the type of the object at a path (comparison 0.3.0). It never reads a repository file. Asked to
+// (DRAFT 0.2.0, D.16), a fifth query reads the pull request's commit message bodies, of which only
+// three trailer keys are kept (src/evidence/trailers.ts).
 //
 // Every section the block needs is written, as `ok` with its data, `unreadable` with the source kind
 // when a read failed, or `unpopulated` with the field when the source answered without it. A failed
 // read is never filled in with a guess.
 
 import type { PathAnswer, PathObject } from '../advisory/advise.js';
+import type { WorkflowJobSummary } from '../advisory/workflow-runs.js';
 import { qualifyIssue, sameIssue } from '../check/index.js';
 import type {
+  AgentFilesEvidence,
   BaselineEvidence,
   Block,
   CheckRun,
@@ -20,7 +24,6 @@ import type {
   CloseEventsEvidence,
   CloseTargetEvidence,
   ClosingReferencesEvidence,
-  CountedRun,
   CountedRuns,
   Deployment,
   DeploymentRelation,
@@ -31,14 +34,21 @@ import type {
   JunitRecord,
   PullRequestEvidence,
   ReferenceEvidence,
+  ReviewCommit,
+  ReviewCommitsEvidence,
+  SarifRecord,
+  ScanRecordEvidence,
   SourceKind,
   TestRecordEvidence,
+  TrailersEvidence,
   Unread,
 } from '../check/types.js';
 import { canonicalize } from '../spec/jcs.js';
 import type { JsonValue } from '../spec/json.js';
 import type { GitHubClient, Read } from './http.js';
 import { countJunitWithSkipped, JunitError } from './junit.js';
+import { countSarif } from './sarif.js';
+import { parseTrailers } from './trailers.js';
 import { readZipEntry, ZipError } from './zip.js';
 
 export const PER_PAGE = 100;
@@ -232,6 +242,29 @@ async function readAllPages<T>(
     if (items.length < PER_PAGE || options.stop?.(items)) return out;
   }
   return null;
+}
+
+// The jobs of a cited workflow run, at its latest attempt. This is advisory context: unlike the
+// pull request's check runs, the result never changes a claim or the verdict.
+export async function readWorkflowRunJobs(
+  client: GitHubClient,
+  repository: string,
+  runId: number,
+): Promise<WorkflowJobSummary[] | null> {
+  return readAllPages(
+    client,
+    'workflow_runs',
+    (page) => `/repos/${repository}/actions/runs/${runId}/jobs?per_page=${PER_PAGE}&page=${page}`,
+    (json) => arr(obj(json).jobs),
+    (item): WorkflowJobSummary => {
+      const job = obj(item);
+      return {
+        name: str(job.name),
+        status: str(job.status),
+        conclusion: strOrNull(job.conclusion),
+      };
+    },
+  );
 }
 
 // ---------------------------------------------------------------- files
@@ -508,6 +541,230 @@ async function readCloseBase(
     baseRef: read.head.baseRef,
     defaultBranch: read.head.defaultBranch,
     commits,
+  };
+}
+
+// ---------------------------------------------------------------- review commits (DRAFT D.18)
+
+// The comparison's commits are read 100 a page, up to this many pages; a comparison with more is
+// read short, and its list is recorded as not complete.
+const COMPARE_PAGES = 10;
+// GitHub's commit API lists at most 3,000 files of one commit, 100 a page here. A list that fills
+// every page may have been cut, and is recorded as not complete.
+const COMMIT_FILE_PAGES = 30;
+const COMPARISON_STATUSES = new Set(['ahead', 'behind', 'identical', 'diverged']);
+
+// The paths one commit changes, as GitHub's commit API lists them (a renamed file under its new
+// path), in code-unit order, each once. Only the file names are kept, never a patch. Null when a
+// page fails or answers in another shape.
+async function readCommitFiles(
+  client: GitHubClient,
+  repository: string,
+  sha: string,
+): Promise<{ files: string[]; complete: boolean } | null> {
+  const files = new Set<string>();
+  for (let page = 1; page <= COMMIT_FILE_PAGES; page++) {
+    const path = `/repos/${repository}/commits/${sha}?per_page=${PER_PAGE}&page=${page}`;
+    const read = await client.read('commit', path);
+    if (!read.ok) return null;
+    let names: string[];
+    try {
+      names = arr(obj(read.json).files).map((f) => str(obj(f).filename));
+    } catch (e) {
+      if (!(e instanceof ShapeError)) throw e;
+      client.markParseError(`GET ${path}`);
+      return null;
+    }
+    for (const name of names) files.add(name);
+    if (names.length < PER_PAGE) {
+      return { files: [...files].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)), complete: true };
+    }
+  }
+  return { files: [...files].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)), complete: false };
+}
+
+// The commits git gives from the handback block's head to the pull request's head (D.18): the
+// pull request's commits, read in full as the close rows read them; GitHub's comparison from...to,
+// each commit with its parents; and for each pull request commit in it that is not a merge of the
+// base, the paths it changes. Read only when a review block is found. A comparison listed short is
+// recorded as not complete, and then no commit's files are read; so is one in which `from` is not
+// an ancestor of `to`.
+export async function readReviewCommits(
+  client: GitHubClient,
+  repository: string,
+  number: number,
+  from: string,
+  to: string,
+): Promise<ReviewCommitsEvidence> {
+  const prCommits = await readCloseBase(client, repository, number);
+  if (prCommits.status !== 'ok') return { status: 'unreadable', source: 'pull_request_commits' };
+
+  const listed: ReviewCommit[] = [];
+  let comparison: string | undefined;
+  let total = 0;
+  let pagesRead = 0;
+  for (let page = 1; page <= COMPARE_PAGES; page++) {
+    const path = `/repos/${repository}/compare/${from}...${to}?per_page=${PER_PAGE}&page=${page}`;
+    const read = await client.read('compare', path);
+    if (!read.ok) return { status: 'unreadable', source: 'compare' };
+    let items: ReviewCommit[];
+    try {
+      const body = obj(read.json);
+      const status = str(body.status);
+      if (!COMPARISON_STATUSES.has(status)) throw new ShapeError();
+      comparison ??= status;
+      total = int(body.total_commits);
+      items = arr(body.commits).map((item) => {
+        const c = obj(item);
+        return { sha: commitOid(c.sha), parents: arr(c.parents).map((p) => commitOid(obj(p).sha)) };
+      });
+    } catch (e) {
+      if (!(e instanceof ShapeError)) throw e;
+      client.markParseError(`GET ${path}`);
+      return { status: 'unreadable', source: 'compare' };
+    }
+    pagesRead = page;
+    listed.push(...items);
+    if (items.length < PER_PAGE || listed.length >= total) break;
+  }
+  const bySha = new Map<string, ReviewCommit>();
+  for (const c of listed) if (!bySha.has(c.sha)) bySha.set(c.sha, c);
+  const commits = [...bySha.values()];
+  const complete = commits.length >= total && pagesRead > 0;
+  const kind = comparison as 'ahead' | 'behind' | 'identical' | 'diverged';
+
+  if (complete && kind === 'ahead') {
+    const inPullRequest = new Set(prCommits.commits);
+    for (const c of commits) {
+      const baseMerge =
+        c.parents.length >= 2 && c.parents.filter((p) => inPullRequest.has(p)).length === 1;
+      if (!inPullRequest.has(c.sha) || baseMerge) continue;
+      const read = await readCommitFiles(client, repository, c.sha);
+      if (read === null) return { status: 'unreadable', source: 'commit' };
+      c.files = read.files;
+      c.filesComplete = read.complete;
+    }
+  }
+  return {
+    status: 'ok',
+    from,
+    to,
+    comparison: kind,
+    complete,
+    pullRequestCommits: prCommits.commits,
+    commits,
+  };
+}
+
+// GitHub lists at most this many files of a comparison; a list that holds this many may have been
+// cut, and is recorded as not complete.
+const COMPARE_FILE_LIMIT = 300;
+
+// The agent's own changed files (D.18): GitHub's comparison of the pull request's base with the
+// handback block's head, its `files` list, which GitHub gives on the first page only, so the page
+// holds one commit. A path counts under its name and, for a rename, its previous name. Only the
+// paths a found review block lists are kept, in code-unit order: the chain rule reads no other. A
+// list GitHub leaves out, or one of 300 files, is recorded as not complete.
+export async function readAgentFiles(
+  client: GitHubClient,
+  repository: string,
+  base: string | null,
+  head: string,
+  listed: readonly string[],
+): Promise<AgentFilesEvidence> {
+  if (base === null) return { status: 'unpopulated', field: 'base.sha' };
+  const path = `/repos/${repository}/compare/${base}...${head}?per_page=1&page=1`;
+  const read = await client.read('compare', path);
+  if (!read.ok) return { status: 'unreadable', source: 'compare' };
+  // The files GitHub listed, or null when the answer has no `files` list.
+  let files: unknown[] | null;
+  let names: string[];
+  try {
+    const body = obj(read.json);
+    files = body.files === undefined ? null : arr(body.files);
+    names = (files ?? []).flatMap((f) => {
+      const file = obj(f);
+      const previous = file.previous_filename;
+      return [str(file.filename), ...(typeof previous === 'string' ? [previous] : [])];
+    });
+  } catch (e) {
+    if (!(e instanceof ShapeError)) throw e;
+    client.markParseError(`GET ${path}`);
+    return { status: 'unreadable', source: 'compare' };
+  }
+  const wanted = new Set(listed);
+  const changed = new Set(names.filter((n) => wanted.has(n)));
+  return {
+    status: 'ok',
+    base,
+    head,
+    complete: files !== null && files.length < COMPARE_FILE_LIMIT,
+    listedByReview: [...changed].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)),
+  };
+}
+
+// ---------------------------------------------------------------- commit trailers (GraphQL, DRAFT D.16)
+
+// The pull request's commits with each one's message body: the message after its first line,
+// never the first line (`messageHeadline`) or the whole message (`message`). Read only when the
+// consumer asks (`dunstan check --trailers`). Not admitted by the hosted route allowlist, which
+// stays the four queries above: the hosted service reads no commit message.
+export const COMMIT_TRAILERS_QUERY = `query($owner: String!, $name: String!, $number: Int!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      commits(first: 100, after: $after) {
+        totalCount
+        nodes { commit { oid messageBody } }
+        pageInfo { hasNextPage endCursor }
+      }
+    }
+  }
+}`;
+
+// Each commit's kept trailers (spec D.16), for the commits that have one, in the order GitHub lists
+// the commits, each commit once. The same commits the close rows read, under the same rule: GitHub
+// lists at most 250, and a list shorter than the count it gives is unreadable. No trailer's value is
+// fetched, followed or resolved.
+export async function readCommitTrailers(
+  client: GitHubClient,
+  repository: string,
+  number: number,
+): Promise<TrailersEvidence> {
+  const { owner, name } = splitRepo(repository);
+  const unreadable = (reason: 'read_failed' | 'commits_short_of_total'): TrailersEvidence => ({
+    status: 'unreadable',
+    source: 'pull_request_commits',
+    reason,
+  });
+  const read = await readGraphqlPages(
+    client,
+    'pull_request_commits',
+    `POST /graphql repository(${repository}).pullRequest(${number}).commits.messageBody`,
+    COMMIT_TRAILERS_QUERY,
+    { owner, name, number },
+    MAX_PAGES,
+    (data) => {
+      const commits = obj(obj(obj(data.repository).pullRequest).commits);
+      return {
+        head: { total: int(commits.totalCount) },
+        items: arr(commits.nodes).map((node) => {
+          const commit = obj(obj(node).commit);
+          return { oid: commitOid(commit.oid), body: str(commit.messageBody) };
+        }),
+        pageInfo: commits.pageInfo,
+      };
+    },
+  );
+  if (read.status !== 'ok') return unreadable('read_failed');
+  const bodies = new Map<string, string>();
+  for (const { oid, body } of read.items) if (!bodies.has(oid)) bodies.set(oid, body);
+  if (bodies.size < read.head.total) return unreadable('commits_short_of_total');
+  return {
+    status: 'ok',
+    commits: [...bodies].flatMap(([oid, body]) => {
+      const parsed = parseTrailers(body);
+      return parsed.trailers.length === 0 ? [] : [{ commit: oid, ...parsed }];
+    }),
   };
 }
 
@@ -982,7 +1239,7 @@ export async function readTestRecord(
   headCommit: string,
   observed?: TestRecordObserved,
 ): Promise<TestRecordEvidence> {
-  return withoutSkipped(await readCountedRuns(client, repository, record, headCommit, observed));
+  return testRecordEntry(await readCountedRuns(client, repository, record, headCommit, observed));
 }
 
 // One side of a baseline entry: the counted runs, without the record they are of.
@@ -991,8 +1248,9 @@ function counted(read: { record: JunitRecord } & CountedRuns): CountedRuns {
   return side;
 }
 
-// A 0.1 `testRecords` entry: the counted runs less `skipped`, which no 0.1 member holds.
-function withoutSkipped(read: { record: JunitRecord } & CountedRuns): TestRecordEvidence {
+// A 0.1 `testRecords` entry: the counted runs, each with its skipped test cases (spec 0.1.14), in
+// the member order the record writes.
+function testRecordEntry(read: { record: JunitRecord } & CountedRuns): TestRecordEvidence {
   if (read.status !== 'ok') return read;
   return {
     record: read.record,
@@ -1001,6 +1259,7 @@ function withoutSkipped(read: { record: JunitRecord } & CountedRuns): TestRecord
       runId: r.runId,
       runAttempt: r.runAttempt,
       executed: r.executed,
+      skipped: r.skipped,
       failed: r.failed,
     })),
   };
@@ -1016,6 +1275,49 @@ async function readCountedRuns(
   headCommit: string,
   observed?: TestRecordObserved,
 ): Promise<{ record: JunitRecord } & CountedRuns> {
+  const side = await readCandidateFiles(
+    client,
+    repository,
+    record,
+    headCommit,
+    (file) => countJunitWithSkipped(new TextDecoder('utf-8').decode(file)),
+    observed,
+  );
+  return { record, ...side };
+}
+
+// A SARIF file that is not one a checker counts (DRAFT D.15): the artifact read is unreadable, as
+// for a JUnit file that is not well-formed.
+class SarifFileError extends Error {}
+
+// The candidate runs of one `sarif` record at the head (DRAFT 0.2.0, D.15), by section 7.5's rule
+// for a `junit` record, each with its SARIF file counted.
+async function readScanRecord(
+  client: GitHubClient,
+  repository: string,
+  record: SarifRecord,
+  headCommit: string,
+): Promise<ScanRecordEvidence> {
+  const side = await readCandidateFiles(client, repository, record, headCommit, (file) => {
+    const counted = countSarif(file);
+    if (!counted.ok) throw new SarifFileError(counted.error);
+    return { tools: counted.tools };
+  });
+  return { record, ...side };
+}
+
+// The candidate runs of a record a CI run published as one file in an artifact (section 7.5), at
+// `headCommit`: the runs of its workflow file at that commit, each at its latest attempt, with a job
+// of its name whose latest attempt uploaded the one artifact of its name, holding a file at its path.
+// `count` reads that file and throws a JunitError, or a SarifFileError, for one it cannot read.
+async function readCandidateFiles<T extends object>(
+  client: GitHubClient,
+  repository: string,
+  record: JunitRecord | SarifRecord,
+  headCommit: string,
+  count: (file: Uint8Array) => T,
+  observed?: TestRecordObserved,
+): Promise<{ status: 'ok'; runs: ({ runId: number; runAttempt: number } & T)[] } | Unread> {
   const workflowFile = record.workflow.split('/').at(-1) as string;
   const runsPath = (page: number) =>
     `/repos/${repository}/actions/workflows/${encodeURIComponent(workflowFile)}/runs?head_sha=${headCommit}&per_page=${PER_PAGE}&page=${page}`;
@@ -1038,14 +1340,14 @@ async function readCountedRuns(
     // No workflow with that file name: there is no run, so no candidate run.
     { notFoundIsEmpty: true },
   );
-  if (listed === null) return { record, ...unreadable('workflow_runs') };
+  if (listed === null) return unreadable('workflow_runs');
   if (observed !== undefined) {
     observed.runsNotCompleted = listed.filter(
       (r) => r.path.replace(/@.*$/, '') === record.workflow && !r.completed,
     ).length;
   }
 
-  const runs: CountedRun[] = [];
+  const runs: ({ runId: number; runAttempt: number } & T)[] = [];
   // The listing gives each run at its latest attempt. A run of another workflow file with the same
   // base name (or a dynamic run) is not a candidate.
   for (const run of listed.filter((r) => r.path.replace(/@.*$/, '') === record.workflow)) {
@@ -1070,7 +1372,7 @@ async function readCountedRuns(
         };
       },
     );
-    if (jobs === null) return { record, ...unreadable('workflow_runs') };
+    if (jobs === null) return unreadable('workflow_runs');
     const named = jobs.filter((j) => j.name === record.job);
     if (named.length === 0) continue;
 
@@ -1090,7 +1392,7 @@ async function readCountedRuns(
         };
       },
     );
-    if (artifacts === null) return { record, ...unreadable('workflow_runs') };
+    if (artifacts === null) return unreadable('workflow_runs');
     const uploaded = artifacts
       .filter((a) => a.name === record.artifact)
       .sort((a, b) => a.id - b.id);
@@ -1101,31 +1403,33 @@ async function readCountedRuns(
     // none there, though the run uploaded a record, is unreadable, not absent, and so are two
     // there, since no rule picks one. An artifact with no creation time cannot be placed outside
     // that attempt, so it leaves the read unreadable too.
-    if (uploaded.some((a) => a.createdAt === null)) return { record, ...unreadable('artifact') };
+    if (uploaded.some((a) => a.createdAt === null)) return unreadable('artifact');
     const latest = uploaded.filter((a) => withinLatestAttempt(named, run, a.createdAt));
-    if (latest.length !== 1) return { record, ...unreadable('artifact') };
+    if (latest.length !== 1) return unreadable('artifact');
     const artifact = latest[0] as { id: number; expired: boolean };
     // The run uploaded the record but it can no longer be downloaded: unreadable, not absent.
-    if (artifact.expired) return { record, ...unreadable('artifact') };
+    if (artifact.expired) return unreadable('artifact');
 
     const zipPath = `/repos/${repository}/actions/artifacts/${artifact.id}/zip`;
     const download = await client.read('artifact', zipPath, {
       json: false,
       locatorSuffix: `#${record.path}`,
     });
-    if (!download.ok) return { record, ...unreadable('artifact') };
+    if (!download.ok) return unreadable('artifact');
     try {
       const file = readZipEntry(download.body, record.path, client.maxEntryBytes);
       if (file === null) continue;
-      const counts = countJunitWithSkipped(new TextDecoder('utf-8').decode(file));
+      const counts = count(file);
       runs.push({ runId: run.id, runAttempt: run.attempt, ...counts });
     } catch (e) {
-      if (!(e instanceof ZipError || e instanceof JunitError)) throw e;
+      if (!(e instanceof ZipError || e instanceof JunitError || e instanceof SarifFileError)) {
+        throw e;
+      }
       client.markParseError(`GET ${zipPath}#${record.path}`);
-      return { record, ...unreadable('artifact') };
+      return unreadable('artifact');
     }
   }
-  return { record, status: 'ok', runs: runs.sort((a, b) => a.runId - b.runId) };
+  return { status: 'ok', runs: runs.sort((a, b) => a.runId - b.runId) };
 }
 
 // ---------------------------------------------------------------- deployments
@@ -1236,6 +1540,29 @@ export interface ReadEvidenceInput {
   // DRAFT 0.2.0 (D.13): also read each `junit` record's counts at the pull request's base commit,
   // into `baseline`. Off by default; it changes no 0.1 section.
   baseTests?: boolean;
+  // DRAFT 0.2.0 (D.16): also read the pull request's commit message bodies and keep their trailers,
+  // into `trailers`. Off by default; it changes no 0.1 section and no claim row reads it.
+  trailers?: boolean;
+  // DRAFT 0.2.0 (D.19): read the check runs at the head even when the block declares no `checks`,
+  // for the CI-failures finding. The read is section 6's, made once: when `checks` is declared it is
+  // the read that already happens. Off by default; no claim row reads it beyond `checks`.
+  ciFailures?: boolean;
+  // DRAFT 0.2.0 (D.17): also read the pull request's commits, as the close rows read them, into
+  // `pullRequestCommits`, for a session log's commit that is not the head. Read with or without a
+  // block; no claim row reads it.
+  pullRequestCommits?: boolean;
+  // DRAFT 0.2.0 (D.17.10): session logs were given. With no block, the pull request's files are
+  // read, once, by the same function and route a block reads them by, so a log's `file_written`
+  // claims can be settled. Nothing else a block needs is read. With a block it changes nothing: the
+  // files are read for the block, as before.
+  sessionLogs?: boolean;
+  // DRAFT 0.2.0 (D.18): the handback block's head, when the report holds a review block after it.
+  // Given, and with a block, the commits from it to the pull request's head are read into
+  // `reviewCommits`. Absent, nothing is read and no section is written.
+  reviewFrom?: string;
+  // DRAFT 0.2.0 (D.18): with `reviewFrom`, the paths the found review blocks list. The agent's own
+  // comparison (base...reviewFrom) is read into `agentFiles`, keeping only these of its paths.
+  reviewPaths?: readonly string[];
 }
 
 export async function readEvidence(
@@ -1262,7 +1589,7 @@ export async function readEvidence(
     if (closeTargetRefs.length > 0) {
       evidence.closeEvents = await readCloseEvents(client, repository, pr.number, closeTargetRefs);
     }
-    if (block.checks !== undefined) {
+    if (block.checks !== undefined || input.ciFailures === true) {
       evidence.checkRuns = await readCheckRuns(
         client,
         repository,
@@ -1284,7 +1611,7 @@ export async function readEvidence(
           : undefined;
       for (const record of records.values()) {
         const head = await readCountedRuns(client, repository, record, block.headCommit);
-        evidence.testRecords.push(withoutSkipped(head));
+        evidence.testRecords.push(testRecordEntry(head));
         if (baseline === undefined) continue;
         const base: { record: JunitRecord } & CountedRuns =
           baseline.baseSha === null
@@ -1294,9 +1621,49 @@ export async function readEvidence(
       }
       if (baseline !== undefined) evidence.baseline = baseline;
     }
+    // DRAFT 0.2.0 (D.15): a DRAFT block's `sarif` records, each distinct one once, in order of first
+    // appearance. A 0.1 block has no `scans`, so nothing is read for it.
+    const scanRecords = new Map<string, SarifRecord>();
+    for (const scan of block.scans ?? []) {
+      if (scan.record.kind !== 'sarif') continue;
+      const record = scan.record as SarifRecord;
+      scanRecords.set(canonicalize(record as unknown as JsonValue), record);
+    }
+    if (scanRecords.size > 0) {
+      evidence.scanRecords = [];
+      for (const record of scanRecords.values()) {
+        evidence.scanRecords.push(
+          await readScanRecord(client, repository, record, block.headCommit),
+        );
+      }
+    }
     if (block.deployedAt !== undefined) {
       evidence.deployments = [await readDeployments(client, repository, pr, block.deployedAt)];
     }
+    if (input.trailers === true) {
+      evidence.trailers = await readCommitTrailers(client, repository, pr.number);
+    }
+    if (input.reviewFrom !== undefined) {
+      evidence.reviewCommits = await readReviewCommits(
+        client,
+        repository,
+        pr.number,
+        input.reviewFrom,
+        pr.headSha,
+      );
+      evidence.agentFiles = await readAgentFiles(
+        client,
+        repository,
+        input.pullRequest.baseSha ?? null,
+        input.reviewFrom,
+        input.reviewPaths ?? [],
+      );
+    }
+  } else if (input.sessionLogs === true) {
+    evidence.files = await readFiles(client, repository, pr);
+  }
+  if (input.pullRequestCommits === true) {
+    evidence.pullRequestCommits = await readCloseBase(client, repository, pr.number);
   }
   evidence.sources = client.sortedSources();
   return evidence;

@@ -8,6 +8,8 @@ against the pull request, its commits and its CI runs, and reports the verdict a
 verdict comes with a record: `dunstan verify` recomputes it offline and `dunstan rerun` re-reads
 the sources, so a reviewer or customer can check it themselves. Deterministic, no LLM.
 
+[Explore example claims in the Dunstan Hugging Face Space](https://huggingface.co/spaces/BargLabs/dunstan).
+
 Add it to a workflow; the agent's report goes in the pull request body
 (`npx -y dunstan template --base main` writes the block for you):
 
@@ -26,7 +28,7 @@ jobs:
   handback:
     runs-on: ubuntu-latest
     steps:
-      - uses: BargLabs/dunstan@v0.1.26 # pin the full commit SHA in production
+      - uses: BargLabs/dunstan@v0.1.36 # pin the full commit SHA in production
         with:
           report-source: pr-body
 ```
@@ -66,7 +68,7 @@ report a pull request's handback before it says done ([`plugins/dunstan/`](plugi
 /plugin install dunstan@barglabs
 ```
 
-The plugin runs the MCP server with `npx -y dunstan@0.1.26 mcp`, the `dunstan` npm package at that
+The plugin runs the MCP server with `npx -y dunstan@0.1.36 mcp`, the `dunstan` npm package at that
 exact version: one self-contained file, no dependencies.
 
 **The token.** When you enable the plugin, Claude Code asks for an optional GitHub token and keeps it
@@ -84,7 +86,12 @@ needs it even on a public project ([`docs/mcp.md`](docs/mcp.md#a-gitlab-merge-re
 **What it reads, and from where.** The server runs on your machine and calls GitHub's API directly
 from it: the pull request, its changed files, commits, check runs, workflow runs and test artifacts,
 deployments, and the issues the block references. Every request is a read. Nothing is written to
-GitHub or to the repository, and nothing is sent to Barg Labs.
+GitHub or to the repository, and the server sends nothing to Barg Labs.
+
+**Checking every pull request without typing anything.** Fill in the plugin's two optional settings, a
+Cejel key and the repositories to send for, and Claude Code sends each session's trimmed log to the
+hosted check once a pull request's commit is pushed. Both are empty by default, and then nothing is
+sent ([what goes and what does not](plugins/dunstan/README.md#checking-every-pull-request-without-typing-anything)).
 
 **Try it.** Three prompts on a public Barg Labs pull request:
 
@@ -303,13 +310,18 @@ and what each conclusion means: [`docs/action.md`](docs/action.md).
 
 ## The hosted tier
 
-Optional, beside the local tools, which never use it. `POST /v0.1/check` with a report or block and
+Optional, beside the local tools, which use it only when you run `dunstan send` or set up sending in
+the Claude Code plugin. `POST /v0.1/check` with a report or block and
 a pull request; Barg Labs' read-only GitHub App reads that pull request's metadata (never file
 contents); the same checker returns a record signed with SSHSIG, which `dunstan verify` re-runs
 offline for the same verdict. Records are kept 90 days by default, report text never. What is read
 and kept, the Contents: read caveat and the API: [`docs/hosted.md`](docs/hosted.md). The Worker is in
 `hosted/`; provisioning and deploys are the operator's
 ([`docs/runbooks/hosted-provisioning.md`](docs/runbooks/hosted-provisioning.md)).
+
+One line sends a Claude Code session from your repository, once the pull request is pushed:
+`DUNSTAN_KEY=... npx -y dunstan send`. It trims each session on your machine (no prompt, file
+content, command text or outside path leaves it); `--dry-run` shows exactly what would go.
 
 ## Retrieval for reader claims (DRAFT)
 
@@ -361,14 +373,17 @@ the record could check 44 of the 149 (24 agreed with it, 20 differed) and none w
 other 105 could not be compared with the record and were not judged. Each figure is bound to the extractor digest, and the `differs`
 figure and base rate to the comparison version too. Any later extractor or comparison is
 "unmeasured" until it is measured anew; it never inherits a figure. The extractor that runs now is
-0.1.5. Since 0.1.2 it stops reading statements about another pull request, an undone change, a
+0.1.6. Since 0.1.2 it stops reading statements about another pull request, an undone change, a
 baseline, a negated list or a deliberate test failure as claims, since 0.1.3 it reads a file list
-or a merge time after a colon, and since 0.1.5 it reads no failure narrated by a red-first run or a
-mutation check, in its own clause, later in the paragraph, or under a heading that says so
-([`docs/advisory.md`](docs/advisory.md), "Attribution", "Lists, merge times and own references"
-and "Red-first runs, mutations and their sections"). Extractor 0.1.4's rules did not generalise to
-held-out pull requests and were reverted ("Labels, used names and descriptions"). No figure is
-published for 0.1.5, so a record it writes says "unmeasured". The comparison that runs is 0.5.0:
+or a merge time after a colon, since 0.1.5 it reads no failure narrated by a red-first run or a
+mutation check, in its own clause, later in the paragraph, or under a heading that says so, and since
+0.1.6 bare file names (no `/`) require an extension from `bareFileExtensions` (or a dotfile or
+`extensionlessFiles` variant in inline code) so dotted code symbols (`LRUCache.get`, `self.get`,
+`LRU.get`, `Format.JSON`) are not read as files
+([`docs/advisory.md`](docs/advisory.md), "Attribution", "Lists, merge times and own references",
+"Red-first runs, mutations and their sections" and "Bare file extensions and dotted code symbols"). Extractor
+0.1.4's rules did not generalise to held-out pull requests and were reverted ("Labels, used names
+and descriptions"). No figure is published for 0.1.6, so a record it writes says "unmeasured". The comparison that runs is 0.5.0:
 a file claim not among the changed files is a possible disagreement only when its path is a file at
 the head, and is unanswered when nothing or a directory is there ("Paths that are not at the
 head"), and a `closes` claim is settled by who closed the target, as the gate's is ("Closes read by

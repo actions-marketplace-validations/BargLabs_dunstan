@@ -25,14 +25,268 @@ handback covers what the issue asked for: an accurate report of the wrong work p
 
 ## What it runs, reads and sends
 
-The plugin starts the MCP server with `npx -y dunstan@0.1.26 mcp`, which downloads the `dunstan`
+The plugin starts the MCP server with `npx -y dunstan@0.1.36 mcp`, which downloads the `dunstan`
 package at that exact version from the npm registry. The package is one self-contained file with no
-dependencies. The server runs on your machine and reads GitHub's API directly from it: the pull
+dependencies. It is started in the plugin's own data folder (`mcp/start.mjs`), never in your repository, so
+a `dunstan` in the repository's `node_modules` or an `.npmrc` there is not used. That does not make a
+repository safe to trust: its own Claude Code settings (`.claude/settings.json`) can change the
+environment every plugin runs in, and so run code with the token. Give a token only read access to the
+repositories you check, and read those settings before you trust a repository. The server runs on your machine and reads GitHub's API directly from it: the pull
 request, its files, commits, check runs, workflow runs and artifacts, deployments, and the issues the
 block references. For a GitLab merge request it reads the same evidence from the GitLab host the
 check names, with the optional GitLab token, which it never sends to GitHub; nor the GitHub token to
-GitLab. Every request is a read. Nothing is written to either forge or the repository, and nothing is
-sent to Barg Labs.
+GitLab. Every request is a read. Nothing is written to either forge or the repository, and the server
+sends nothing to Barg Labs.
+
+## Checking every pull request without typing anything
+
+Off until you fill in two settings: a Cejel key, and the repositories to send for. Then, when Claude
+Code finishes a turn and the branch's head commit is pushed to a pull request, a hook
+(`hooks/start.mjs`) starts `npx -y dunstan@0.1.36 send-hook` in a process of its own, and Claude Code
+does not wait for it. It sends the session's trimmed log to Barg Labs' hosted service, Cejel, once
+for each head commit, and Cejel keeps a signed record. No `dunstan init` and no handback block is needed for it.
+
+- **Sent:** the repository and pull request, the pull request's description, and for each session
+  that worked on the branch, with its sub-agents: its id, the harness and model names, each tool
+  event's name, id and time, each written path inside the repository, each command's kind and the
+  commits git confirms it made.
+- **Not sent:** any prompt, answer, thinking, file content, tool output, command text, or path
+  outside the repository; and any session of a repository you did not name. One kept inside a repository you
+  named, with its own `.git` or as a submodule, counts as another repository: its sessions and
+  paths are left out. Which repository a session is of is settled when it starts; one the plugin
+  did not see start is not sent. [`docs/hosted.md`](https://github.com/BargLabs/dunstan/blob/main/docs/hosted.md#without-typing-it) says
+  what cannot be told apart.
+- **What a `pass` shows:** the head commit came from the session, and no commit the session names is
+  missing. It does not check test counts. A handback block does.
+
+Claude Code shows the result at your next message. With either setting empty the hook does nothing.
+The pull request is the one the GitHub CLI names, or without it, the one GitHub's API gives for the
+commit, read with the GitHub token above if you gave one. More:
+[`docs/hosted.md`](https://github.com/BargLabs/dunstan/blob/main/docs/hosted.md#without-typing-it).
+
+## Changes in 0.1.36
+
+- **Security: the plugin no longer starts its MCP server in the repository you have open (#268).** It
+  ran `npx` there, and `npx` runs a `dunstan` that the repository itself carries in `node_modules`, and
+  follows the repository's `.npmrc`. So a repository you had told Claude Code to trust could run its own
+  code with the GitHub or GitLab token you gave the plugin. This is true of every earlier version of
+  the plugin: update it if you gave it a token. The server now starts in the plugin's data folder. We
+  know of no case where this was used.
+- **What it does not stop.** A repository you trust in Claude Code can still set the environment that
+  plugins run in, through its own `.claude/settings.json`, and so run code with the token. Read those
+  settings before you trust a repository, and give the plugin a read-only token.
+  Nor does it stop a `node` that the repository carries, if your `PATH` has a relative entry such as
+  `./node_modules/.bin`: remove such entries.
+- **Other MCP clients.** One that starts its servers in the open project has the same weakness with the
+  `npx` entry. [`docs/mcp.md`](https://github.com/BargLabs/dunstan/blob/main/docs/mcp.md#in-another-mcp-client) gives an entry that does not.
+
+A relative `outPath` still means a path in the folder the session is in. The checker, its verdicts and
+the record format are as in 0.1.35. Not tested on Windows.
+
+Also, outside this package: in the hosted service, a key on a paid plan works only for the repositories
+chosen when it was made (#274, `docs/hosted.md`).
+
+## Changes in 0.1.35
+
+- **The plugin can send each pull request's session by itself (#272, #273).** Off until you fill in
+  two new settings: a Cejel key, and the repositories to send for. Then, when Claude Code finishes a
+  turn and the branch's head commit is pushed to a pull request, the plugin does what `dunstan send`
+  does, once for each head commit, and Claude Code shows the answer at your next message. It sends
+  the same data as `dunstan send`, and no session of a repository you did not name. Which repository
+  a session is of is settled when the session starts, so one already open when you fill in the
+  settings is not sent: start a new one. What is sent, and what cannot be told apart, is under
+  "Checking every pull request without typing anything" above. Not tested on Windows.
+
+With either setting empty nothing is sent, as in 0.1.34. The checker, its verdicts and the record
+format are as in 0.1.34.
+
+## Changes in 0.1.34
+
+- **`dunstan send` reads what sub-agents did (#236, #260).** Claude Code keeps a sub-agent's work in
+  files of its own. One that made a commit on the branch, or wrote a file the branch changes, is now
+  added to its session's log, trimmed the same way. So a head commit a sub-agent made can give `pass`,
+  where 0.1.33 gave `unverifiable`. No new kind of data is sent, but there is more of it, and the
+  output counts the files added and those left out. `--dry-run` shows it and sends nothing.
+  Sub-agents run side by side, so a commit counts as one's only when it was made during a command of
+  its own that could make a commit.
+- **A record another version wrote says how to verify it (#259).** `dunstan verify` still refuses it,
+  and now prints the command with the version that wrote it: `npx dunstan@<version> verify ...`.
+- **`dunstan verify` quotes what a record says of its checker (#264).** A name or version that is not
+  a plain word is printed in quotes, with every character that is not printable ASCII escaped, so
+  that a record cannot put a sentence of its own into the message.
+
+Verdicts and the record format are as in 0.1.33.
+
+Also, outside this package: the hosted service can make a signed record of each merged pull request by
+itself, once an administrator turns it on (#248, `docs/hosted.md`).
+
+## Changes in 0.1.33
+
+- **`dunstan send` after a first try (#241, #243).** The hosted service is now named Cejel: the links
+  `dunstan send` prints go to its GitHub App's new address and to `app.cejel.ai`. The App's old
+  address, which 0.1.32 prints, no longer leads to it. When the App does not cover the repository,
+  the error says so first and says how to add it. The folders it looked in are one line. What is
+  sent, and every verdict, is as in 0.1.32.
+
+## Changes in 0.1.32
+
+- **One line sends a Claude Code session to the hosted check (#235, #238).** `dunstan send`, run in
+  the repository on the pull request's branch, finds the pull request with the GitHub CLI (or takes
+  `--pr <n>`) and the Claude Code sessions that made its commits or wrote the files it changes. It
+  trims each on your machine as `dunstan session-log` does, prints what will be sent, posts one
+  request with the key in `DUNSTAN_KEY`, and prints the verdict. No prompt, answer, file content,
+  tool output, command text or path outside the repository is sent. `--dry-run` shows what would go
+  and sends nothing. A merged pull request can be sent too. `pass` from logs shows that the head
+  commit came from the session and that no commit the log names is missing from the pull request; it
+  does not check test counts or the report's prose. A commit a person made by hand, or one made by a
+  sub-agent, whose work Claude Code keeps in a file that is not read (#236), gives `unverifiable`.
+  Not tested on Windows.
+
+Also, outside this package (#239): the hosted check now checks a pull request when a session log
+sent with it names a commit or a written file, even when nothing else shows an agent made it, and
+counts it like any other checked pull request. The label `do not check` still excludes it.
+
+## Changes in 0.1.31
+
+- **A Claude Code session, with no handback block (DRAFT D.17.10, #233).** `dunstan session-log`
+  converts a Claude Code transcript, on the machine the agent ran on, into a session log that holds
+  no command text and no path outside the repository, and names the commits git confirms the session
+  made. `dunstan check --session-log` with no block now reads the pull request's file list, so each
+  write the session records is settled against it. `pass` from logs shows that the head commit came
+  from the logged session and that no commit the log names is missing from the pull request; it does
+  not check test counts or the report's prose. A commit a person makes in the same second as one of
+  the agent's shell calls, or one the agent's own rebase rewrites, is counted as the session's.
+  Given a transcript itself, `dunstan check --session-log` refuses it and prints the
+  `dunstan session-log` command to run.
+- **CI failures the block does not declare (DRAFT D.19, #231).** `dunstan check --ci-failures` reads
+  the check runs at the head even when the block declares no `checks`, and prints and records a
+  failure the block does not declare beside the verdict. It is never part of the verdict. The option
+  is on the command line only, and is refused for a GitLab merge request.
+
+Also, outside this package: the hosted check reads `dunstan-review` blocks as `dunstan check` does
+(#221), and reads its list of agent accounts from `hosted/agent-accounts.json` (#224).
+`docs/hosted.md` says where not to keep a session log, which can carry secrets its sharer cannot see
+(#223).
+
+## Changes in 0.1.30
+
+- **Review blocks (DRAFT D.18, #218).** When a reviewer or operator pushes commits onto a pull
+  request after the agent's `dunstan-handback` commit and declares them in `dunstan-review` blocks,
+  `dunstan check` follows the chain from the agent's head to the pull request head
+  (`evidence.reviewCommits` and `evidence.agentFiles`, verified offline by `dunstan verify`). A file
+  listed in a review block drops its `undeclared_file` row only when the agent's own diff
+  (`base...handback head`) was read in full and did not touch that file; any file the agent changed
+  without declaring stays `undeclared_file`, whatever a review block lists.
+- **Advisory extractor 0.1.6 (#219).** Bare file names without a `/` now require a recognised
+  extension (`bareFileExtensions`, 91 common source, config, build, lock, doc, schema and asset
+  extensions, disjoint from `hostExtensions`) with lowercase extension rules (allowing uppercase
+  only on ALL-CAPS stems such as `README.MD`), while keeping inline-code dotfiles (`.env.local`,
+  `.eslintrc.cjs`) and `extensionlessFiles` variants (`Dockerfile.prod`, `Makefile.am`). Bare dotted
+  code symbols in inline code such as `LRUCache.get`, `self.get`, `LRU.get`, `Format.JSON` and
+  `Router.Go` are no longer proposed as undeclared `file_changed` claims. Grammar digest
+  `6e2c07f2e0d5a750e0336cb039c777da9d43e3dc397e15c5115453d4eebcddad`.
+
+Also, outside this package (#214, #215, in #216): the hosted check computes `expiresAt` from the
+stored R2 object's `uploaded` timestamp rather than reading the clock a second time, and
+`docs/hosted.md` states both session-log cases (with a block and without a block under D.17.9).
+
+## Changes in 0.1.29
+
+Session-log claims, stage 2c (spec D.17.9). This is DRAFT (spec DRAFT 0.2.0). It runs from the
+command line, and in a hosted check that posts session logs (stage 3). It has no MCP tool option
+and no Action input.
+
+- **A pull request with session logs and no block gets its verdict from the logs.** With
+  `dunstan check --session-log`, no handback block, and at least one log of a harness with an
+  adapter, the record gains `sessionLogVerdict`, and its verdict is the logs':
+  - `fail` when a log names a commit that the pull request's commit list, read in full, does not
+    hold;
+  - `pass` when nothing fails and the pull request's head is among the logs' commits;
+  - otherwise `unverifiable`, with the reasons, such as `head_not_in_session_logs`.
+
+  Under the verdict the CLI prints `no handback block: verdict from <n> session log(s)`, and for
+  `head_not_in_session_logs` it prints a remedy: give the log of the session that made the head
+  commit, or add a block. `dunstan verify` recomputes the member and the verdict. Before 0.1.29,
+  such a report was `unverifiable` (`block_missing`) whatever its logs showed.
+- **A commit outside the pull request is a `fail` observed claim.** A `commit_produced` claim whose
+  commit the fully read commit list lacks now reads `fail` (`commit_not_in_pull_request`) in every
+  record with logs. With a block it stays out of the verdict: the block's verdict, claim rows and
+  `digests.claims` are unchanged.
+- **Unchanged.** A record with a block, a record whose logs have no adapter, and every record
+  written without `--session-log` are written as 0.1.28 writes them, apart from the version.
+
+Also, outside this package: a hosted record whose verdict came from session logs, and whose logs
+gave at least one commit or written file, counts as a record that checked a claim
+(`docs/hosted.md`, "What counts").
+
+## Changes in 0.1.28
+
+Session-log claims, stages 1 to 2b (#204, #205 and the comparison below). Every part is DRAFT
+(spec DRAFT 0.2.0, D.17), command line only (no MCP tool option, Action input or hosted read), and
+outside the verdict: a record's verdict, claim rows and `digests.claims` are the same with or
+without a session log, and a record written without `--session-log` is byte for byte what 0.1.27
+writes, apart from the version.
+
+- **The extractor experiment (stage 1, #204).** `experiments/session-log-2026-12/` reads a coding
+  agent's session log, a timeline of harness hook events, by fixed rules with no model, network or
+  clock, and proposes what the session's tools wrote, ran and committed. It writes no record and is
+  not in the package.
+- **`dunstan check --session-log <file>` and `--session-log-root <abs path>` (stage 2a, #205).**
+  Each log (one per session) is read by the rules `session-log-rules-0.1.0`, named by their digest,
+  and kept in a DRAFT record as `evidence.sessionLogs`: the tool events a rule read, with paths
+  mapped to the repository under the root you give, command classes and pattern ids; never a
+  prompt, a response, a command string, an absolute path or a hash. The record gains observed
+  claims (`file_written`, `command_run`, `commit_produced`), each `pass` or `unverifiable`, never
+  `fail`, printed after the verdict as one line per session.
+- **The block compared with the session logs (stage 2b, spec D.17.8).** With `--session-log` and a
+  found block, the record gains `sourceComparison`: a declared file no write tool in the logs wrote,
+  a written pull request file the block did not declare, a pull request file list not read in full,
+  a declared local test run with no test command in any log, and a declared head no log names.
+  Printed after the session lines as context, at most 20 lines; a missing event is not proof that
+  something did not happen (a build can write a declared file), so none is a claim or a verdict.
+  `dunstan verify` recomputes it.
+
+Also since 0.1.27, outside this package: the hosted tier's trial now carries on as Free, with 20
+changes a month and a selection of which pull requests get a record (#202, `docs/hosted.md`).
+
+## Changes in 0.1.27
+
+Fixes from an early outside user's first install: #175, #176, #177, #178 and #179 (in #180 and
+#181), and #200.
+
+- **`dunstan template` tells untracked files apart from uncommitted changes (#200).** Untracked
+  files alone (build output, a local notes file) get a note with their count saying they are not in
+  the block and do not affect it, in place of the note for changes that are not committed. Beside
+  uncommitted changes, their count follows that note. The block is the same in every case.
+- **`dunstan template --allow-detached` (#179, in #181).** Builds a block for a commit checked out
+  at a detached HEAD, on request; the note names the branch as `detached HEAD <sha>`. Without the
+  flag a detached HEAD is still refused.
+- **`dunstan init` and `dunstan survey` for a first install (#175 to #178, in #180).** `init`
+  leaves a `CLAUDE.md` that imports `AGENTS.md` alone instead of appending the instructions twice;
+  merges Jest's and Vitest's test path patterns into one where both are found; says the gate checks
+  `headCommit`, `filesChanged`, `checks` and `references` without editing any workflow, and that
+  test counts are an optional second step; and names `unverifiable-conclusion: neutral` on the
+  Action step for a gradual rollout. A survey in which no selected pull request carries a block
+  names `dunstan survey --advisory`.
+- **A declared test total that counts the record's skips passes (spec 0.1.14, #182).** The count
+  row passes where the declared count equals the executed test cases, or the executed and skipped
+  test cases of the same JUnit file together, and the table prints all three, e.g. `tests: declared
+  1070 = 1067 executed + 3 skipped in the record`. Records hold `skipped` beside executed and
+  failed; a record written before 0.1.14 is decided as it was.
+- **The Action's summary prints the same count line (#183, in #185).**
+- **Cited workflow runs, as context (#181).** With `--advisory`, a workflow run the report cites
+  (`run <id>`, `workflow run <id>` or an Actions run URL in the pull request's repository) is read
+  at its latest attempt, and the record, the table and the Action summary show its jobs by outcome,
+  its skipped jobs and whether coverage is full, partial, incomplete or unreadable. At most 20 runs;
+  never part of the verdict.
+- **Scanner findings (DRAFT 0.2.0, spec D.15, #174).** With `dunstan check --draft-scans`, a DRAFT
+  block can declare `scans: [{tool, findings, record}]`, a finding count checked against the SARIF
+  file CI published, read as a JUnit record is. Only the tool name and version and each result's
+  rule id, level and suppression status are read. The rows are recorded and left out of the verdict.
+- **Commit trailers as context (DRAFT, spec D.16, #197).** `dunstan check --trailers` reads the pull
+  request's commit message bodies and keeps their `Agent-Logs-Url`, `Co-Authored-By` and
+  `Assisted-by` trailers, printed after the verdict as context and recorded in a DRAFT record; no
+  claim reads them. Command line only.
 
 ## Changes in 0.1.26
 
@@ -186,7 +440,7 @@ sent to Barg Labs.
   JUnit record CI published, read as the check reads them. When those counts do not settle, it
   returns the block without tests and says why, and the skill tells Claude never to fill them in by
   hand. `tests.from: "local"` declares a local run. The block is byte for byte what the CLI prints:
-  [`docs/mcp.md`](../../docs/mcp.md).
+  [`docs/mcp.md`](https://github.com/BargLabs/dunstan/blob/main/docs/mcp.md).
 
 ## Changes in 0.1.15
 
@@ -195,7 +449,7 @@ sent to Barg Labs.
   reads it again from the first page, up to 3 reads, so a pull request that closed during the read
   is listed rather than missed (when all 3 reads moved, the last can still miss one, and the summary
   says so). The record keeps each abandoned read's pages, and `dunstan verify` checks the rule:
-  [`docs/survey.md`](../../docs/survey.md).
+  [`docs/survey.md`](https://github.com/BargLabs/dunstan/blob/main/docs/survey.md).
 
 ## Changes in 0.1.14
 
@@ -214,18 +468,18 @@ sent to Barg Labs.
   unchanged.
 - **`dunstan junit-merge`** joins the JUnit files Maven Surefire and Gradle write, one per test
   class, into the one file a record names. CI recipes for pytest, jest, vitest, Maven, Gradle and
-  Go: [`docs/ci-test-records.md`](../../docs/ci-test-records.md).
+  Go: [`docs/ci-test-records.md`](https://github.com/BargLabs/dunstan/blob/main/docs/ci-test-records.md).
 - **Tests claims need a token**, as `closes` does: GitHub answers an artifact download only with
   one, even on a public repository, so without a token a test count is `unverifiable`
   (`source_unreadable:artifact`). The documentation said otherwise before.
 - **`dunstan survey` (DRAFT)**, a read-only report over a repository's recent closed pull requests
   of which claims the record could settle and why the rest could not. It records whether it read
   with a token and lists each pull request once, and its record verifies offline for consistency,
-  not completeness: [`docs/survey.md`](../../docs/survey.md).
+  not completeness: [`docs/survey.md`](https://github.com/BargLabs/dunstan/blob/main/docs/survey.md).
 - **Marketplace listing.** The Action's description uses the words people search for, and the
   repository README opens with the Dunstan logo, one sentence on what Dunstan checks and a complete
   `pull_request` workflow. No behaviour change.
-- **Study 3 withdrawn.** [`WITHDRAWAL.md`](../../experiments/open-source-advisory-2026-11-study3/WITHDRAWAL.md)
+- **Study 3 withdrawn.** [`WITHDRAWAL.md`](https://github.com/BargLabs/dunstan/blob/main/experiments/open-source-advisory-2026-11-study3/WITHDRAWAL.md)
   records that the operator withdrew study 3 on 19 October 2026, before any search ran. Its
   preregistration is unchanged.
 

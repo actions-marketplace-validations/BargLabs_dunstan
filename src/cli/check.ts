@@ -9,10 +9,11 @@ import { GITLAB_PROJECT, reportFromMergeRequestDescription } from '../evidence/g
 import { DEFAULT_GITLAB_HOST, GITLAB_HOST, GitHubClient, GitLabClient } from '../evidence/http.js';
 import { type Report, reportFromComment, reportFromPullRequestBody } from '../evidence/report.js';
 import { checkPullRequest, githubReaders, gitlabReaders } from '../pipeline/check-pull-request.js';
-import { type Assurance, serializeRecord } from '../record/build.js';
+import { type Assurance, rerunCommands, serializeRecord } from '../record/build.js';
 import { checkerIdentity } from '../record/checker.js';
 import { keyFingerprint, signRecordFile } from '../record/sign.js';
 import { type CliIo, exitFor, renderRecord, UsageError } from './output.js';
+import { MAX_RERUN_COMMAND, sessionLogsOption } from './session-logs.js';
 
 export const REPOSITORY = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\/[A-Za-z0-9._-]{1,100}$/;
 
@@ -71,6 +72,11 @@ export async function check(args: string[], io: CliIo): Promise<number> {
       advisory: { type: 'boolean' },
       'base-tests': { type: 'boolean' },
       'test-paths': { type: 'string', multiple: true },
+      'draft-scans': { type: 'boolean' },
+      trailers: { type: 'boolean' },
+      'ci-failures': { type: 'boolean' },
+      'session-log': { type: 'string', multiple: true },
+      'session-log-root': { type: 'string' },
       'gitlab-project': { type: 'string' },
       mr: { type: 'string' },
       'gitlab-host': { type: 'string' },
@@ -103,6 +109,17 @@ export async function check(args: string[], io: CliIo): Promise<number> {
   }
   const excluded = parseCheckRunIds(values['exclude-check-run']);
   const assurance = await signingAssurance(values['sign-key'], values.signer);
+  // DRAFT 0.2.0 (D.17): every log is read before the network, so a bad one writes no record.
+  const out = values.out ?? defaultRecordFile(values.repo, number);
+  const sessionLogs = sessionLogsOption(values['session-log'], values['session-log-root']);
+  if (
+    sessionLogs !== undefined &&
+    rerunCommands(basename(out), sessionLogs.rerunArgs).online.length > MAX_RERUN_COMMAND
+  ) {
+    throw new UsageError(
+      `--session-log: the record's re-run command would pass ${MAX_RERUN_COMMAND} characters; give fewer logs or shorter file names`,
+    );
+  }
 
   const client = new GitHubClient({
     token: io.env.GITHUB_TOKEN,
@@ -111,7 +128,6 @@ export async function check(args: string[], io: CliIo): Promise<number> {
   });
   if (!client.hasToken) io.err('dunstan: GITHUB_TOKEN is not set; reading anonymously\n');
 
-  const out = values.out ?? defaultRecordFile(values.repo, number);
   const file = values['report-file'];
   const author = values['report-comment-author'];
   const record = await checkPullRequest({
@@ -131,11 +147,19 @@ export async function check(args: string[], io: CliIo): Promise<number> {
     checker: checkerIdentity(io.artifact),
     recordFile: basename(out),
     ...(assurance === undefined ? {} : { assurance }),
+    // DRAFT D.18: review blocks after the handback block are always read on GitHub.
+    reviewBlocks: true,
     advisory: values.advisory === true,
     baseTests: values['base-tests'] === true,
     ...(values['test-paths'] === undefined
       ? {}
       : { testPaths: testPathsOption(values['test-paths']) }),
+    ...(values['draft-scans'] === true ? { draftBlocks: true } : {}),
+    ...(values.trailers === true ? { trailers: true } : {}),
+    ...(values['ci-failures'] === true ? { ciFailures: true } : {}),
+    ...(sessionLogs === undefined
+      ? {}
+      : { sessionLogs: { entries: sessionLogs.entries, rerunArgs: sessionLogs.rerunArgs } }),
   });
   writeFileSync(out, serializeRecord(record));
   io.out(renderRecord(record, { hasToken: client.hasToken, caller: 'cli' }));
@@ -169,6 +193,11 @@ interface CheckValues {
   advisory?: boolean | undefined;
   'base-tests'?: boolean | undefined;
   'test-paths'?: string[] | undefined;
+  'draft-scans'?: boolean | undefined;
+  trailers?: boolean | undefined;
+  'ci-failures'?: boolean | undefined;
+  'session-log'?: string[] | undefined;
+  'session-log-root'?: string | undefined;
   'gitlab-project'?: string | undefined;
   mr?: string | undefined;
   'gitlab-host'?: string | undefined;
@@ -189,6 +218,11 @@ async function checkGitLab(values: CheckValues, io: CliIo): Promise<number> {
     ['--advisory', values.advisory === true],
     ['--base-tests', values['base-tests'] === true],
     ['--test-paths', values['test-paths'] !== undefined],
+    ['--draft-scans', values['draft-scans'] === true],
+    ['--trailers', values.trailers === true],
+    ['--ci-failures', values['ci-failures'] === true],
+    ['--session-log', values['session-log'] !== undefined],
+    ['--session-log-root', values['session-log-root'] !== undefined],
   ];
   const named = refused.filter(([, given]) => given).map(([flag]) => flag);
   if (named.length > 0) {

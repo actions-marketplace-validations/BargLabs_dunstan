@@ -18,7 +18,7 @@ export const READ_PERMISSIONS = {
   pull_requests: 'read',
 } as const;
 
-const HEADERS = {
+export const GITHUB_HEADERS = {
   accept: 'application/vnd.github+json',
   'x-github-api-version': '2022-11-28',
   'user-agent': 'dunstan-hosted',
@@ -90,15 +90,19 @@ export interface AppCredentials {
   privateKey: string;
 }
 
-export type TokenResult = { ok: true; token: string } | { ok: false; status: number };
+// `repository`: owner/name as GitHub has it now, when the token was asked for by the repository's id and
+// the answer says.
+export type TokenResult =
+  | { ok: true; token: string; repository?: string }
+  | { ok: false; status: number };
 
-// An installation token for one repository (its name; the owner is the installation's account),
-// with read permissions only.
+// An installation token for one repository, with read permissions only: by its name (the owner is the
+// installation's account), or by its id, which a rename does not change.
 export async function installationToken(
   transport: GuardedTransport,
   app: AppCredentials,
   installationId: number,
-  repositoryName: string,
+  repository: string | number,
   now: Date,
 ): Promise<TokenResult> {
   const jwt = await appJwt(app.appId, app.privateKey, now);
@@ -106,17 +110,35 @@ export async function installationToken(
     `${GITHUB_API_ORIGIN}/app/installations/${installationId}/access_tokens`,
     {
       method: 'POST',
-      headers: { ...HEADERS, authorization: `Bearer ${jwt}`, 'content-type': 'application/json' },
-      body: JSON.stringify({ repositories: [repositoryName], permissions: READ_PERMISSIONS }),
+      headers: {
+        ...GITHUB_HEADERS,
+        authorization: `Bearer ${jwt}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        ...(typeof repository === 'number'
+          ? { repository_ids: [repository] }
+          : { repositories: [repository] }),
+        permissions: READ_PERMISSIONS,
+      }),
     },
   );
   if (response.status !== 201) {
     await response.body?.cancel();
     return { ok: false, status: response.status };
   }
-  const body = (await response.json()) as { token?: unknown };
+  const body = (await response.json()) as { token?: unknown; repositories?: unknown };
   if (typeof body.token !== 'string') return { ok: false, status: 502 };
-  return { ok: true, token: body.token };
+  if (typeof repository === 'string') return { ok: true, token: body.token };
+  // By id: the one repository the token is for, under the name it has now. GitHub's schema does not
+  // promise the list, so an answer without one is a token with no name.
+  if (body.repositories === undefined) return { ok: true, token: body.token };
+  const scoped = Array.isArray(body.repositories) ? body.repositories : [];
+  const only = scoped.length === 1 ? (scoped[0] as { id?: unknown; full_name?: unknown }) : null;
+  if (only?.id !== repository || typeof only.full_name !== 'string') {
+    return { ok: false, status: 502 };
+  }
+  return { ok: true, token: body.token, repository: only.full_name };
 }
 
 // true or false when GitHub answered, null when it did not (the caller then decides nothing).
@@ -129,7 +151,7 @@ export async function installationExists(
   const jwt = await appJwt(app.appId, app.privateKey, now);
   const response = await transport.fetch(
     `${GITHUB_API_ORIGIN}/app/installations/${installationId}`,
-    { headers: { ...HEADERS, authorization: `Bearer ${jwt}` } },
+    { headers: { ...GITHUB_HEADERS, authorization: `Bearer ${jwt}` } },
   );
   await response.body?.cancel();
   if (response.status === 200) return true;
